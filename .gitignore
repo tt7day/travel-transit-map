@@ -1,0 +1,7 @@
+# runtime data (rebuilt by the daily job)
+backend/data/runtime/
+backend/node_modules/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store

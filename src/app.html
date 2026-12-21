@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f4f6ef">
+<title>石家庄高铁 3 小时圈</title>
+<style>
+/*STYLE*/
+</style>
+</head>
+<body>
+<header class="masthead">
+  <div class="frame masthead-inner">
+    <a class="brand" href="#" aria-label="高铁近游首页"><span class="brand-mark"><i class="train"></i></span><span>高铁近游</span></a>
+    <button class="about-link" id="about" type="button"><span class="info-icon" aria-hidden="true">i</span> 数据说明</button>
+  </div>
+</header>
+<main class="frame">
+  <section class="intro" aria-labelledby="page-title">
+    <div>
+      <div class="origin"><span class="pin" aria-hidden="true"></span> 石家庄站出发</div>
+      <h1 id="page-title">高铁 <strong>3 小时</strong>直达圈</h1>
+      <p>探索从石家庄出发，坐一趟车就能抵达的城市。</p>
+    </div>
+    <div class="stats" aria-label="时刻表覆盖范围">
+      <div><b id="city-count">–</b><span>外地城市及地区</span></div>
+      <div><b id="station-count">–</b><span>到达车站</span></div>
+      <div><b>180<span class="minute">分钟</span></b><span>车程上限</span></div>
+    </div>
+  </section>
+  <section class="query" aria-label="查询直达城市">
+    <div class="search">
+      <span class="magnifier" aria-hidden="true"></span>
+      <input id="search" type="search" placeholder="搜索城市、车站或车次" aria-label="搜索城市、车站或车次" autocomplete="off" spellcheck="false">
+      <button id="clear" class="clear" type="button" aria-label="清空搜索" hidden>×</button>
+    </div>
+    <div class="time-filters" role="group" aria-label="最长车程">
+      <button type="button" data-limit="180" aria-pressed="true">全部</button>
+      <button type="button" data-limit="60" aria-pressed="false">1 小时内</button>
+      <button type="button" data-limit="120" aria-pressed="false">2 小时内</button>
+      <button type="button" data-limit="180-only" aria-pressed="false">2–3 小时</button>
+    </div>
+    <label class="date-wrap"><span class="sr-only">快照内乘车日期</span><select id="date"><option value="-1">全部开行日</option></select></label>
+    <button id="g-only" class="type-filter" type="button" aria-pressed="false"><span class="check" aria-hidden="true"></span>仅 G 字头</button>
+  </section>
+  <section class="explorer" aria-label="地图与目的地">
+    <div class="map-card">
+      <div class="map-stage" id="map-stage">
+        <canvas id="map" aria-label="石家庄出发高铁直达目的地分布。地图上的站点也可通过目的地列表访问。"></canvas>
+        <div id="map-points" class="map-points"></div>
+        <div class="map-title"><span class="globe-icon" aria-hidden="true">◎</span><div><b>直达铁路网</b><small><i aria-hidden="true"></i><span id="map-layer">城市层 · 放大看车站</span></small></div></div>
+        <a class="map-list-link" href="#results">看列表 ↓</a>
+        <div class="north" aria-hidden="true"><b>N</b><i></i></div>
+        <div class="zoom" aria-label="地图缩放">
+          <button type="button" id="zoom-in" aria-label="放大">+</button>
+          <button type="button" id="zoom-out" aria-label="缩小">−</button>
+          <button type="button" id="map-reset" aria-label="回到全览" title="回到全览"><span class="target-icon" aria-hidden="true"></span></button>
+        </div>
+        <div class="map-legend" aria-label="地图图例">
+          <span><i class="dot band-one"></i>60 分钟内</span><span><i class="dot band-two"></i>61–120 分钟</span><span><i class="dot band-three"></i>121–180 分钟</span>
+          <span class="reference-key"><i class="dot" aria-hidden="true"></i>参考城市</span>
+        </div>
+        <small class="map-credit">NASA / Natural Earth</small>
+      </div>
+    </div>
+    <section class="results" id="results" aria-labelledby="results-title">
+      <div class="results-head">
+        <div><h2 id="results-title">目的地 <output id="result-count"></output></h2><p id="results-desc">车站 · 最快直达车程</p></div>
+        <div class="result-controls">
+          <label class="sort-wrap"><span class="sr-only">目的地显示方式</span>
+            <select id="view"><option value="station">按车站</option><option value="city">按地区</option></select>
+          </label>
+          <label class="sort-wrap"><span class="sr-only">排序方式</span>
+            <select id="sort"><option value="fast">最快优先</option><option value="slow">最远车程</option><option value="name">按名称</option></select>
+          </label>
+        </div>
+      </div>
+      <div class="result-list" id="result-list"></div>
+    </section>
+  </section>
+  <footer class="page-footer"><span><span class="snapshot-dot"></span>时刻表快照 <span id="snapshot-date"></span></span><span>实际开行与余票以 <a href="https://kyfw.12306.cn/otn/leftTicket/init" target="_blank" rel="noopener noreferrer">铁路 12306 ↗</a> 为准</span></footer>
+</main>
+<dialog id="city-dialog" aria-labelledby="city-title"><div class="dialog-inner" id="city-detail"></div></dialog>
+<dialog id="about-dialog" aria-labelledby="about-title">
+  <div class="dialog-inner">
+    <form method="dialog"><button class="close" aria-label="关闭">×</button></form>
+    <h2 id="about-title">查询口径与数据来源</h2>
+    <p id="about-snapshot"></p>
+    <ul class="method">
+      <li>仅从石家庄站出发，按列车在本站的发车时间到目的站到达时间计算。最长 180 分钟，包含 180 分钟。</li>
+      <li>默认包括快照中的 G、D、C 字头车次。按地区查看时通常按地级市归并，河北省直管的定州、辛集与雄安新区单列。外地地区统计不含石家庄。按车站可查看每个到达站。</li>
+      <li>地图全览显示主要城市。点一次「＋」进入车站层，继续放大可展开密集站名。站名引线指向站点，绿色实线为铁路通道示意。地区标记落在当前最快到达站。</li>
+      <li>灰色为视野内的邻省地级市。按 12 月 19–27 日的全量快照判断，从石家庄站无 G、D、C 直达，或最快直达超过 180 分钟的城市灰显。灰色标记仅供方位参考，不参与目的地统计。</li>
+      <li>快照汇总不同开行日期的车次。最快车次可能只在部分日期开行，出行前请按乘车日期在铁路 12306 核对。2026 年 12 月 28 日起铁路调图并变更部分车次。</li>
+      <li>车次显示两个编号时，两个编号都可搜索，对应同一趟车。G659 的石家庄至巩义南等区间按公开时刻与开行日期补录。</li>
+    </ul>
+    <div class="credits">
+      <a id="source-link" target="_blank" rel="noopener noreferrer">中国铁路 GTFS（CC BY 4.0） ↗</a>
+      <a href="https://huoche.qunar.com/train/timetable/G659" target="_blank" rel="noopener noreferrer">补录车次 · G659 时刻与开行日期 ↗</a>
+      <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">站点坐标 · OpenStreetMap ↗</a>
+      <a href="https://science.nasa.gov/earth/earth-observatory/blue-marble-next-generation/base-topography/" target="_blank" rel="noopener noreferrer">地形影像 · NASA Blue Marble ↗</a>
+      <a href="https://www.naturalearthdata.com/" target="_blank" rel="noopener noreferrer">地图矢量 · Natural Earth ↗</a>
+      <a href="https://datav.aliyun.com/portal/school/atlas/area_selector" target="_blank" rel="noopener noreferrer">省级轮廓 · DataV GeoAtlas ↗</a>
+      <a href="https://www.dzs.gov.cn/col/1598682388236/2024/05/28/1716859655464.html" target="_blank" rel="noopener noreferrer">定州省直管 · 定州市人民政府 ↗</a>
+      <a href="https://www.sjz.gov.cn/columns/605800bc-8f44-4a43-bef3-a0184c995c90/202504/10/56491ad5-99cd-4b93-a4f4-f0b75c770d67.html" target="_blank" rel="noopener noreferrer">辛集省直管 · 石家庄市人民政府 ↗</a>
+      <a href="https://www.xiongan.gov.cn/2018-04/10/c_129847190.htm" target="_blank" rel="noopener noreferrer">白洋淀和白沟站 · 中国雄安 ↗</a>
+    </div>
+  </div>
+</dialog>
+<script id="rail-data" type="application/json">/*DATA*/</script>
+<script>
+/*SCRIPT*/
+</script>
+</body>
+</html>

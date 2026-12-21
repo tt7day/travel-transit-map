@@ -1,0 +1,589 @@
+"use strict";
+/* 直达圈 · 全国城市高铁 3 小时圈 (H5).
+ * Data comes from the backend API; the timetable query itself is resolved
+ * server-side by lib/query_core.js so the H5 and the mini program agree. */
+
+const API_BASE = (() => {
+  const m = document.querySelector('meta[name="api-base"]');
+  if (m && m.content) return m.content.replace(/\/$/, "");
+  if (location.protocol === "file:") return "http://127.0.0.1:8787";
+  return location.origin;
+})();
+
+const $ = (id) => document.getElementById(id);
+const fmtDuration = (m) => (m < 60 ? m + " 分钟" : Math.floor(m / 60) + " 小时" + (m % 60 ? " " + (m % 60) + " 分" : ""));
+const fmtClock = (minutes) => {
+  const v = ((minutes % 1440) + 1440) % 1440;
+  return String(Math.floor(v / 60)).padStart(2, "0") + ":" + String(v % 60).padStart(2, "0");
+};
+const bandOf = (minutes) => (minutes <= 60 ? "band-one" : minutes <= 120 ? "band-two" : "band-three");
+
+const state = {
+  origin: { city: "", name: "", province: "", station: "", stationName: "", stations: [] },
+  geo: null,
+  meta: null,
+  dates: [],
+  data: null, // latest /api/origin response
+  query: "", limit: "180", date: -1, kind: false, sort: "fast", view: "station",
+  mapStations: [], mapCities: [], mapReference: [],
+};
+
+/* ---------------- API ---------------- */
+async function api(path, params) {
+  const url = new URL(API_BASE + path);
+  if (params) for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, v);
+  }
+  const res = await fetch(url, { headers: { Accept: "application/json" } });
+  if (!res.ok) {
+    let detail = "";
+    try { detail = (await res.json()).error || ""; } catch {}
+    throw new Error(`${res.status} ${detail}`);
+  }
+  return res.json();
+}
+
+/* ---------------- map rendering ---------------- */
+const mapStage = $("map-stage");
+const markers = $("map-points");
+const canvas = $("map");
+const ctx = canvas.getContext("2d");
+const camera = { zoom: 1, x: 0, y: 0, width: 0, height: 0, fitted: false, w: 0, s: 0, e: 0, n: 0 };
+const CHINA = { w: 73, s: 18, e: 135, n: 53.6 };
+const stationLayerZoom = 1.25;
+const hovered = { item: null };
+
+function viewBounds() {
+  return state.origin.city === "130100" ? [103, 28, 128, 44] : [CHINA.w, CHINA.s, CHINA.e, CHINA.n];
+}
+function fitScale() {
+  const [w, s, e, n] = viewBounds();
+  const sx = camera.width / (e - w);
+  const sy = camera.height / ((n - s) * 1.26);
+  return Math.min(sx, sy) * 1.02;
+}
+function project([lon, lat]) {
+  const [w, s, e, n] = viewBounds();
+  const scale = fitScale() * camera.zoom;
+  const cx = (w + e) / 2, cy = (n + s) / 2;
+  return [camera.width / 2 + (lon - cx) * scale + camera.x, camera.height / 2 + (cy - lat) * scale * 1.26 + camera.y];
+}
+function unproject(x, y) {
+  const [w, s, e, n] = viewBounds();
+  const scale = fitScale() * camera.zoom;
+  const cx = (w + e) / 2, cy = (n + s) / 2;
+  return [cx + (x - camera.width / 2 - camera.x) / scale, cy - (y - camera.height / 2 - camera.y) / (scale * 1.26)];
+}
+
+function drawLine(points, closeLoop) {
+  if (points.length < 2) return;
+  ctx.beginPath();
+  points.forEach(([lon, lat], i) => {
+    const [x, y] = project([lon, lat]);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  if (closeLoop) ctx.closePath();
+  ctx.stroke();
+}
+
+function drawMap() {
+  if (!camera.width || !camera.height) return;
+  const { width, height } = camera;
+  mapStage.classList.toggle("is-zoomed", camera.zoom > 1);
+  ctx.fillStyle = "#0c2426";
+  ctx.fillRect(0, 0, width, height);
+  const shade = ctx.createLinearGradient(0, 0, width, height);
+  shade.addColorStop(0, "rgba(30,62,56,.55)");
+  shade.addColorStop(.55, "rgba(14,40,38,.15)");
+  shade.addColorStop(1, "rgba(8,28,26,.5)");
+  ctx.fillStyle = shade;
+  ctx.fillRect(0, 0, width, height);
+  // graticule
+  ctx.strokeStyle = "rgba(177,232,210,.07)";
+  ctx.lineWidth = 0.6;
+  const [w, s, e, n] = viewBounds();
+  const step = camera.zoom < 2 ? 5 : 1;
+  for (let lon = Math.ceil(w / step) * step; lon <= e; lon += step) drawLine([[lon, s], [lon, n]]);
+  for (let lat = Math.ceil(s / step) * step; lat <= n; lat += step) drawLine([[w, lat], [e, lat]]);
+  // province borders from geo bboxes (schematic)
+  if (state.geo) {
+    ctx.strokeStyle = "rgba(204,239,215,.16)";
+    ctx.lineWidth = 0.7;
+    for (const c of state.geo.cities) {
+      if (!c.bbox) continue;
+      const [bw, bs, be, bn] = c.bbox;
+      const box = [[bw, bs], [be, bs], [be, bn], [bw, bn]];
+      const p = box.map(project);
+      if (p[1][0] < -10 || p[0][0] > width + 10 || p[3][1] < -10 || p[0][1] > height + 10) continue;
+      drawLine(box, true);
+    }
+  }
+  drawReferenceCities();
+  // connection lines from origin to current results (schematic)
+  const o = state.origin.station && state.data ? state.data.origin : null;
+  if (o && state.data) {
+    const ocoord = state.origin.coords || originCoords();
+    if (ocoord) {
+      const list = currentMapItems().slice(0, 60);
+      ctx.save();
+      ctx.lineCap = "round";
+      for (const it of list) {
+        if (!it.coords) continue;
+        const a = project(ocoord), b = project(it.coords);
+        ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]);
+        ctx.strokeStyle = "rgba(164,232,213,.20)"; ctx.lineWidth = 1; ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
+  drawMarkers();
+}
+
+function originCoords() {
+  if (state.origin.coords) return state.origin.coords;
+  const back = state.data && state.data.stations.find((x) => x.id === state.origin.station);
+  return back ? back.coords : null;
+}
+
+/* ---------------- reference cities ---------------- */
+function referenceCities() {
+  // Cities in geo that are not reachable within the current map viewport but visible on screen.
+  // We use the current snapshot's "no direct" info from state.data? Keep it light: show grey dots
+  // for all big cities in view that are not part of current results.
+  const items = currentMapItems();
+  const have = new Set(items.map((x) => x.city || x.id));
+  if (state.origin.city) have.add(state.origin.city);
+  if (state.origin.station) have.add(state.origin.station);
+  return (state.geo ? state.geo.cities : []).filter((c) => !have.has(c.id) && c.coords && !c.districts)
+    .map((c) => ({ id: c.id, name: c.name, coords: c.coords }));
+}
+
+function visibleReferenceCities() {
+  return referenceCities().filter(({ coords: [lon, lat] }) => {
+    const [x, y] = project([lon, lat]);
+    return x >= 5 && x <= camera.width - 5 && y >= 5 && y <= camera.height - 5;
+  });
+}
+
+function drawReferenceCities() {
+  ctx.save();
+  ctx.globalAlpha = 0.42;
+  ctx.fillStyle = "#c1cfca";
+  ctx.font = camera.width < 480 ? "500 6px sans-serif" : "500 7px sans-serif";
+  ctx.textBaseline = "middle";
+  for (const { name, coords: [lon, lat] } of visibleReferenceCities()) {
+    const [x, y] = project([lon, lat]);
+    ctx.beginPath(); ctx.arc(x, y, 2.6, 0, Math.PI * 2); ctx.fill();
+    ctx.fillText(name, x + 4.5, y);
+  }
+  ctx.restore();
+}
+
+/* ---------------- markers ---------------- */
+function currentMapItems() {
+  if (!state.data) return [];
+  if (state.view === "city" || (camera.zoom < stationLayerZoom && !state.query.trim())) {
+    const list = state.view === "city" ? state.data.cities : state.data.cities;
+    if (camera.zoom < stationLayerZoom && !state.query.trim()) {
+      // overview: show the most prominent destination cities
+      return list.slice(0, camera.width < 480 ? 13 : 17);
+    }
+    return list;
+  }
+  if (state.query.trim()) {
+    return state.view === "city" ? state.data.cities : state.data.stations;
+  }
+  return state.data.stations;
+}
+
+function boxOverlap(a, b) { return a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]; }
+
+function makeMarker(item, isOrigin) {
+  const el = document.createElement("button");
+  el.type = "button";
+  const [x, y] = project(isOrigin ? originCoords() : item.coords);
+  el.className = "map-pin " + (isOrigin ? "origin-point" : bandOf(item.fastest));
+  el.style.left = x + "px";
+  el.style.top = y + "px";
+  if (!isOrigin) {
+    el.dataset.destination = item.id;
+    if (!item.stations && item.name !== undefined) el.classList.add("station-pin");
+    el.title = item.name + (item.cityName && item.cityName !== item.name ? "" : "") + " · 最快 " + fmtDuration(item.fastest);
+  } else {
+    el.title = "回到起点全览 · " + (state.origin.stationName || "");
+  }
+  el.setAttribute("aria-label", el.title);
+  el.innerHTML = '<i class="dot" aria-hidden="true"></i><span class="pin-caption">' +
+    (isOrigin ? (state.origin.stationName || "起点") + " · 起点" : item.name + "<em>" + item.fastest + "′</em>") + "</span>";
+  return { el, caption: el.lastElementChild, x, y, isOrigin, item };
+}
+
+function drawMarkers() {
+  const { width, height } = camera;
+  const layer = $("map-layer");
+  const status = camera.zoom >= stationLayerZoom ? "车站层 · 放大看更多站名" : "城市层 · 放大看车站";
+  if (layer.textContent !== status) layer.textContent = status;
+  const stageBounds = mapStage.getBoundingClientRect();
+  const controls = Array.from(mapStage.querySelectorAll(".map-title,.map-list-link,.map-legend,.zoom,.north,.map-credit"));
+  const occupied = controls.map((e) => e.getBoundingClientRect())
+    .filter((r) => r.width && r.height)
+    .map((r) => [r.left - stageBounds.left - 4, r.top - stageBounds.top - 4, r.right - stageBounds.left + 4, r.bottom - stageBounds.top + 4]);
+  const items = currentMapItems();
+  const points = [];
+  const oc = originCoords();
+  if (state.origin.station && oc) {
+    const o = makeMarker({ id: "__origin", name: state.origin.name, fastest: 0 }, true);
+    if (o.x >= 8 && o.x <= width - 8 && o.y >= 8 && o.y <= height - 8) points.push(o);
+  }
+  for (const item of items) {
+    if (!item.coords) continue;
+    const m = makeMarker(item, false);
+    if (m.x >= 8 && m.x <= width - 8 && m.y >= 8 && m.y <= height - 8) points.push(m);
+  }
+  markers.replaceChildren(...points.map((p) => p.el));
+  for (const p of points) {
+    p.labelWidth = p.caption.offsetWidth;
+    p.labelHeight = p.caption.offsetHeight;
+    const gap = p.isOrigin ? 9 : 7;
+    occupied.push([p.x - gap, p.y - gap, p.x + gap, p.y + gap]);
+  }
+  ctx.save();
+  ctx.lineWidth = 0.85;
+  ctx.strokeStyle = "rgba(192,228,215,.73)";
+  for (const p of points) {
+    const box = placeLabel(p.x, p.y, p.labelWidth, p.labelHeight, occupied);
+    if (!box) { p.caption.remove(); p.el.classList.add("simple"); continue; }
+    const [left, top] = box;
+    p.caption.style.left = left + 2 - p.x + "px";
+    p.caption.style.top = top + 2 - p.y + "px";
+    ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(Math.max(left + 2, Math.min(p.x, left + p.labelWidth)), Math.max(top + 2, Math.min(p.y, top + p.labelHeight))); ctx.stroke();
+    occupied.push(box);
+  }
+  ctx.restore();
+}
+
+function placeLabel(x, y, w, h, occupied) {
+  const { width, height } = camera;
+  for (const gap of [12, 23, 36, 52, 69]) {
+    const positions = [
+      [x + gap, y - h / 2], [x - gap - w, y - h / 2],
+      [x - w / 2, y - gap - h], [x - w / 2, y + gap],
+      [x + gap, y - gap - h], [x - gap - w, y - gap - h], [x + gap, y + gap], [x - gap - w, y + gap],
+    ];
+    for (const [left, top] of positions) {
+      const box = [left - 2, top - 2, left + w + 2, top + h + 2];
+      if (box[0] < 3 || box[1] < 3 || box[2] > width - 3 || box[3] > height - 3) continue;
+      if (occupied.some((o) => boxOverlap(box, o))) continue;
+      return box;
+    }
+  }
+  return null;
+}
+
+function resizeMap() {
+  camera.width = mapStage.clientWidth;
+  camera.height = mapStage.clientHeight;
+  const scale = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(camera.width * scale);
+  canvas.height = Math.round(camera.height * scale);
+  ctx.setTransform(scale, 0, 0, scale, 0, 0);
+  drawMap();
+}
+
+function zoomMap(multiplier, px = camera.width / 2, py = camera.height / 2) {
+  const before = camera.zoom;
+  camera.zoom = Math.max(1, Math.min(8, camera.zoom * multiplier));
+  if (camera.zoom <= 1) { camera.x = 0; camera.y = 0; drawMap(); return; }
+  const k = camera.zoom / before;
+  camera.x = (camera.x + camera.width / 2 - px) * k - camera.width / 2 + px;
+  camera.y = (camera.y + camera.height / 2 - py) * k - camera.height / 2 + py;
+  drawMap();
+}
+
+/* ---------------- origin picker ---------------- */
+const originBtn = $("origin-btn");
+const originPanel = $("origin-panel");
+const originSearch = $("origin-search");
+const originList = $("origin-list");
+let originResults = [];
+
+async function openOriginPanel() {
+  originPanel.hidden = false;
+  originBtn.setAttribute("aria-expanded", "true");
+  originSearch.value = "";
+  await loadOriginResults("");
+  originSearch.focus();
+}
+function closeOriginPanel() {
+  originPanel.hidden = true;
+  originBtn.setAttribute("aria-expanded", "false");
+}
+async function loadOriginResults(q) {
+  try {
+    const res = await api("/api/origins", { q });
+    originResults = res.cities || [];
+    renderOriginList();
+  } catch (e) {
+    originList.innerHTML = '<div class="empty-origin">加载失败：' + e.message + "</div>";
+  }
+}
+function renderOriginList() {
+  if (!originResults.length) {
+    originList.innerHTML = '<div class="empty-origin">没有找到匹配的城市或车站</div>';
+    return;
+  }
+  originList.innerHTML = originResults.map((c) =>
+    '<button type="button" class="origin-item' + (c.id === state.origin.city ? " active" : "") + '" role="option" data-city="' + c.id + '" data-name="' + c.name + '"><i class="dot"></i><b>' + c.name + "</b><small>" + (c.province && c.province !== c.name ? c.province : "") + "</small></button>"
+  ).join("");
+}
+originBtn.addEventListener("click", () => (originPanel.hidden ? openOriginPanel() : closeOriginPanel()));
+originBtn.addEventListener("keydown", (e) => { if (e.key === "ArrowDown" && originPanel.hidden) { e.preventDefault(); openOriginPanel(); } });
+originSearch.addEventListener("input", () => loadOriginResults(originSearch.value));
+originSearch.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && originResults.length) { e.preventDefault(); selectOrigin(originResults[0]); }
+  if (e.key === "Escape") closeOriginPanel();
+});
+originList.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-city]");
+  if (!btn) return;
+  selectOrigin(originResults.find((c) => c.id === btn.dataset.city));
+});
+document.addEventListener("pointerdown", (e) => {
+  if (!originPanel.hidden && !e.target.closest(".origin-box")) closeOriginPanel();
+});
+
+async function selectOrigin(city, station) {
+  if (!city) return;
+  closeOriginPanel();
+  state.origin = { city: city.id, name: city.name, province: city.province || "", coords: city.coords || null, station: "?" };
+  // update URL hash for sharing
+  history.replaceState(null, "", "#city=" + encodeURIComponent(city.id));
+  await reload();
+}
+
+/* ---------------- data loading ---------------- */
+async function reload() {
+  if (!state.origin.city) return;
+  try {
+    const params = { city: state.origin.city, limit: state.limit, date: state.date, kind: state.kind ? "g" : "", sort: state.sort, view: state.view, q: state.query, station: state.origin.station && state.origin.station !== "?" ? state.origin.station : "" };
+    const res = await api("/api/origin", params);
+    state.data = res;
+    state.dates = res.dates;
+    state.origin = Object.assign({}, state.origin, {
+      name: res.origin.name, province: res.origin.province, station: res.origin.station,
+      stationName: res.origin.stationName, stations: res.origin.stations,
+    });
+    if (!state.origin.coords) {
+      const originStation = res.stations.find((s) => s.id === res.origin.station);
+      // origin station coordinates are not in results; derive from geo city center
+      state.origin.coords = (state.geo ? (state.geo.cities.find((c) => c.id === res.origin.city) || {}).coords : null) || null;
+    }
+    applyMeta();
+    render();
+  } catch (e) {
+    $("result-list").innerHTML = '<div class="empty">加载失败：' + e.message + '<br><button type="button" id="retry">重试</button></div>';
+    const retry = $("retry"); if (retry) retry.addEventListener("click", reload);
+  }
+}
+
+function applyMeta() {
+  if (!state.data) return;
+  $("origin-name").textContent = state.origin.name;
+  $("origin-station").textContent = state.origin.stationName + (state.origin.stations.length > 1 ? "" : "");
+  $("title-city").textContent = state.origin.name;
+  document.title = state.origin.name + "高铁 3 小时直达圈 · 直达圈";
+  $("stat-cities").textContent = state.data.cities.length;
+  $("stat-stations").textContent = state.data.stations.length;
+  $("snapshot-date").textContent = state.meta ? state.meta.snapshot : "";
+  // origin station chips
+  const chips = $("origin-stations");
+  if (state.data.origin.stations.length > 1) {
+    chips.innerHTML = "<span>出发站</span>" + state.data.origin.stations.map((s) =>
+      '<button type="button" class="station-chip" data-station="' + s.id + '" aria-pressed="' + (s.id === state.origin.station) + '">' + s.name + "</button>"
+    ).join("");
+  } else chips.innerHTML = "";
+  // date options
+  if (state.dates.length) {
+    const sel = $("date");
+    if (sel.options.length !== state.dates.length + 1) {
+      sel.innerHTML = '<option value="-1">全部开行日</option>' + state.dates.map((d, i) => '<option value="' + i + '">' + d.slice(5).replace("-", " 月 ") + " 日</option>").join("");
+      sel.value = String(state.date);
+    }
+  }
+  if (state.meta) {
+    const ga = state.meta.source;
+    $("source-link").href = ga || "https://github.com/wensimehrp/chinese-railway-gtfs";
+  }
+}
+
+function render() {
+  const res = state.data;
+  if (!res) return;
+  const items = state.view === "city" ? res.cities : res.stations;
+  const label = (res.dateIndex >= 0 ? state.dates[res.dateIndex].slice(5).replace("-", " 月 ") + " 日 · " : "") + (state.view === "station" ? "车站" : "地区");
+  $("result-count").textContent = items.length;
+  $("results-desc").textContent = label + " · 最快直达车程";
+  const list = $("result-list");
+  if (!items.length) {
+    list.innerHTML = '<div class="empty">没有符合条件的目的地<br><button type="button" id="reset-filters">清除筛选</button></div>';
+    $("reset-filters").addEventListener("click", resetFilters);
+  } else {
+    list.innerHTML = items.map((item) => {
+      const subtitle = state.view === "city"
+        ? (item.name === state.origin.name ? "本市" : item.province) + " · " + item.stations[0].name + (item.stations.length > 1 ? "等 " + item.stations.length + " 站" : "")
+        : (item.cityName !== item.name ? item.cityName + " · " : "") + item.cityProvince + " · " + item.trips[0][0] + " " + fmtClock(item.trips[0][1] > 1440 ? item.trips[0][1] - 1440 : item.trips[0][1]) + " 发";
+      return '<button type="button" class="city-row ' + bandOf(item.fastest) + '" data-destination="' + item.id + '"><i class="dot" aria-hidden="true"></i><span class="city-text"><b>' +
+        item.name + "</b><small>" + subtitle + '</small></span><span class="duration">' + fmtDuration(item.fastest) + '</span><span class="chevron" aria-hidden="true">›</span></button>';
+    }).join("");
+  }
+  list.scrollTop = 0;
+  drawMap();
+}
+
+function resetFilters() {
+  $("search").value = "";
+  state.query = "";
+  state.kind = false;
+  state.limit = "180";
+  state.date = -1;
+  $("date").value = "-1";
+  $("g-only").setAttribute("aria-pressed", "false");
+  document.querySelectorAll("[data-limit]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.limit === "180")));
+  reload();
+}
+
+/* ---------------- detail dialog ---------------- */
+const dialog = $("city-dialog");
+function findDestination(id) {
+  const res = state.data;
+  const inStations = res.stations.find((s) => s.id === id);
+  const inCities = res.cities.find((c) => c.id === id);
+  const inStationsView = state.view === "station";
+  return { station: inStations, city: inCities, asCity: inStationsView && inCities ? false : !!inCities };
+}
+function tripTable(station) {
+  const trips = station.trips;
+  const dates = state.dates;
+  $("station-summary").textContent = trips.length + " 条直达车次记录 · 最快 " + fmtDuration(station.fastest);
+  const showDays = state.date < 0;
+  $("trip-rows").innerHTML = trips.map(([code, depart, elapsed, days]) => {
+    const arrival = depart + elapsed;
+    const operating = dates.filter((_, i) => days & (1 << i)).map((d) => d.slice(5).replace("-", "/"));
+    const dayCell = showDays
+      ? '<td class="train-days" title="' + operating.join("、") + '">' + (operating.length === dates.length ? "每日" : operating.length + " 天") + "</td>"
+      : "";
+    return "<tr><th scope='row'>" + code + "</th><td>" + fmtClock(depart) + "</td><td>" + fmtClock(arrival) + (arrival >= 1440 ? " 次日" : "") + "</td><td>" + fmtDuration(elapsed) + "</td>" + dayCell + "</tr>";
+  }).join("");
+  if (!trips.length) $("trip-rows").innerHTML = '<tr><td colspan="5">当前筛选条件下没有车次</td></tr>';
+}
+
+function openDestination(id) {
+  const pos = findDestination(id);
+  if (!pos.station && !pos.city) return;
+  const city = pos.city;
+  const stations = pos.city ? pos.city.stations : null;
+  // stations in city view are summary objects {id,name,fastest}; full trips are in res.stations
+  const full = stations ? stations.map((s) => state.data.stations.find((x) => x.id === s.id)).filter(Boolean) : [];
+  const cityName = city ? city.name : pos.station.name;
+  const detailLabel = city ? city.province + " · " + (stations.length > 1 ? stations.length + " 个到达站" : "1 个到达站") : (pos.station.cityName !== pos.station.name ? pos.station.cityName + " · " : "") + pos.station.cityProvince;
+  const fastest = city ? city.fastest : pos.station.fastest;
+  const list = full.length > 1 ? full : [];
+  $("city-detail").innerHTML =
+    '<form method="dialog"><button class="close" aria-label="关闭">×</button></form>' +
+    '<h2 id="city-title">' + state.origin.name + " → " + cityName + "</h2>" +
+    '<div class="route-summary"><b>最快 ' + fmtDuration(fastest) + "</b><span>" + detailLabel + "</span></div>" +
+    (list.length > 1 ? '<label class="station-select">到达站<select id="city-station">' + list.map((s) => '<option value="' + s.id + '">' + s.name + " · " + fmtDuration(s.fastest) + "</option>").join("") + "</select></label>" : "") +
+    '<p id="station-summary"></p><div class="train-list" tabindex="0" aria-label="直达车次"><table><thead><tr><th scope="col">车次</th><th scope="col">' + (state.origin.stationName || "出发") + '发</th><th scope="col">到站</th><th scope="col">车程</th>' + (state.date < 0 ? '<th scope="col">快照开行</th>' : "") + '</tr></thead><tbody id="trip-rows"></tbody></table></div>' +
+    '<p>' + (state.date < 0 ? "选择快照内的乘车日期可查看当天车次。" : "乘车日期 " + state.dates[state.date] + "。") + " 实际开行以铁路 12306 为准。</p>" +
+    '<a class="rail-link" href="https://kyfw.12306.cn/otn/leftTicket/init" target="_blank" rel="noopener noreferrer">前往铁路 12306 核对 ↗</a>';
+  const target = list.length ? list : [pos.station];
+  const select = $("city-station");
+  if (select) {
+    select.addEventListener("change", () => {
+      const s = target.find((x) => x.id === select.value);
+      if (s) tripTable(s);
+      dialog.querySelector(".train-list").scrollTop = 0;
+    });
+  }
+  if (target[0]) tripTable(target[0]);
+  dialog.showModal();
+}
+
+/* ---------------- events ---------------- */
+const search = $("search");
+const dateSel = $("date");
+search.addEventListener("input", () => {
+  state.query = search.value;
+  $("clear").hidden = !search.value;
+  camera.zoom = 1; camera.x = 0; camera.y = 0;
+  reload();
+});
+$("clear").addEventListener("click", () => { search.value = ""; state.query = ""; $("clear").hidden = true; reload(); search.focus(); });
+dateSel.addEventListener("change", () => { state.date = Number(dateSel.value); reload(); });
+$("sort").addEventListener("change", (e) => { state.sort = e.target.value; reload(); });
+$("view").addEventListener("change", (e) => { state.view = e.target.value; reload(); });
+document.querySelectorAll("[data-limit]").forEach((b) => b.addEventListener("click", () => {
+  document.querySelector('[data-limit][aria-pressed="true"]').setAttribute("aria-pressed", "false");
+  b.setAttribute("aria-pressed", "true");
+  state.limit = b.dataset.limit;
+  reload();
+}));
+$("g-only").addEventListener("click", (e) => { state.kind = !state.kind; e.currentTarget.setAttribute("aria-pressed", String(state.kind)); reload(); });
+$("origin-stations").addEventListener("click", (e) => {
+  const chip = e.target.closest("[data-station]");
+  if (!chip || chip.dataset.station === state.origin.station) return;
+  state.origin.station = chip.dataset.station;
+  reload();
+});
+$("result-list").addEventListener("click", (e) => {
+  const row = e.target.closest("[data-destination]");
+  if (row) openDestination(row.dataset.destination);
+});
+markers.addEventListener("click", (e) => {
+  const m = e.target.closest(".map-pin");
+  if (!m) return;
+  if (m.classList.contains("origin-point")) { $("map-reset").click(); return; }
+  openDestination(m.dataset.destination);
+});
+$("about").addEventListener("click", () => $("about-dialog").showModal());
+document.querySelectorAll("dialog").forEach((d) => d.addEventListener("click", (e) => { if (e.target === d) d.close(); }));
+$("zoom-in").addEventListener("click", () => zoomMap(1.28));
+$("zoom-out").addEventListener("click", () => zoomMap(1 / 1.28));
+$("map-reset").addEventListener("click", () => { camera.zoom = 1; camera.x = 0; camera.y = 0; drawMap(); });
+let drag;
+mapStage.addEventListener("pointerdown", (e) => {
+  if (e.target !== canvas || e.button !== 0) return;
+  drag = { id: e.pointerId, x: e.clientX, y: e.clientY, ox: camera.x, oy: camera.y };
+  canvas.setPointerCapture(e.pointerId);
+  mapStage.classList.add("dragging");
+});
+mapStage.addEventListener("pointermove", (e) => {
+  if (!drag || drag.id !== e.pointerId) return;
+  camera.x = Math.max(-camera.width * camera.zoom, Math.min(camera.width * camera.zoom, drag.ox + e.clientX - drag.x));
+  camera.y = Math.max(-camera.height * camera.zoom, Math.min(camera.height * camera.zoom, drag.oy + e.clientY - drag.y));
+  drawMap();
+});
+for (const ev of ["pointerup", "pointercancel", "lostpointercapture"]) canvas.addEventListener(ev, () => { drag = undefined; mapStage.classList.remove("dragging"); });
+new ResizeObserver(resizeMap).observe(mapStage);
+
+/* ---------------- boot ---------------- */
+async function boot() {
+  try {
+    const [meta, geo] = await Promise.all([api("/api/meta"), api("/api/geo")]);
+    state.meta = meta;
+    state.geo = geo;
+    $("about-snapshot").textContent = "快照发布于 " + meta.snapshot + "，覆盖 " + meta.dates[0] + " 至 " + meta.dates[meta.dates.length - 1] + " 的开行记录。";
+    // initial origin from URL hash or default Shijiazhuang
+    let cityId = "130100";
+    const m = /city=([0-9a-zA-Z]+)/.exec(location.hash || "");
+    if (m) cityId = m[1];
+    let city = geo.cities.find((c) => c.id === cityId) || geo.cities.find((c) => c.id === "130100") || geo.cities[0];
+    state.origin = { city: city.id, name: city.name, province: city.province, coords: city.coords, station: "?" };
+    resizeMap();
+    await reload();
+  } catch (e) {
+    $("result-list").innerHTML = '<div class="empty">无法连接数据服务：' + e.message + "<br><small>请确认后端 API 已启动（默认 http://127.0.0.1:8787）</small></div>";
+  }
+}
+window.addEventListener("hashchange", () => { const m = /city=([0-9a-zA-Z]+)/.exec(location.hash || ""); if (m && m[1] !== state.origin.city && state.geo) { const city = state.geo.cities.find((c) => c.id === m[1]); if (city) selectOrigin(city); } });
+boot();
