@@ -165,6 +165,12 @@ async function handleApi(req, res, u) {
         departures: snap.departures.length, lastError: await meta.lastError(),
       });
     }
+    if (pathname.startsWith("/api/snapshot/") && pathname.endsWith(".json")) {
+      const id = pathname.slice("/api/snapshot/".length, -".json".length);
+      const buf = await storage.get(`snapshots/${id}.json`);
+      if (!buf) return send(res, 404, { error: "snapshot not found" });
+      return send(res, 200, buf, { "Content-Type": "application/json; charset=utf-8" });
+    }
     if (pathname === "/api/geo") {
       const geo = await dataset.loadGeo();
       return send(res, 200, { cities: geo.cities.map((c) => ({ id: c.id, name: c.name, province: c.province, coords: c.coords, bbox: c.bbox, districts: c.districts })) });
