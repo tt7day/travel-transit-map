@@ -21,6 +21,7 @@ const bandOf = (minutes) => (minutes <= 60 ? "band-one" : minutes <= 120 ? "band
 const state = {
   origin: { city: "", name: "", province: "", station: "", stationName: "", stations: [] },
   geo: null,
+  borders: null,   // province outline rings
   meta: null,
   dates: [],
   data: null, // latest /api/origin response
@@ -105,36 +106,40 @@ function drawMap() {
   const step = camera.zoom < 2 ? 5 : 1;
   for (let lon = Math.ceil(w / step) * step; lon <= e; lon += step) drawLine([[lon, s], [lon, n]]);
   for (let lat = Math.ceil(s / step) * step; lat <= n; lat += step) drawLine([[w, lat], [e, lat]]);
-  // province borders from geo bboxes (schematic)
-  if (state.geo) {
-    ctx.strokeStyle = "rgba(204,239,215,.16)";
-    ctx.lineWidth = 0.7;
-    for (const c of state.geo.cities) {
-      if (!c.bbox) continue;
-      const [bw, bs, be, bn] = c.bbox;
-      const box = [[bw, bs], [be, bs], [be, bn], [bw, bn]];
-      const p = box.map(project);
-      if (p[1][0] < -10 || p[0][0] > width + 10 || p[3][1] < -10 || p[0][1] > height + 10) continue;
-      drawLine(box, true);
+  // province outlines (simplified rings from DataV GeoAtlas)
+  if (state.borders && state.borders.length) {
+    ctx.strokeStyle = "rgba(204,239,215,.30)";
+    ctx.lineWidth = 0.9;
+    ctx.lineJoin = "round";
+    for (const ring of state.borders) {
+      ctx.beginPath();
+      let started = false;
+      for (const [lon, lat] of ring) {
+        const [x, y] = project([lon, lat]);
+        if (x < -60 || x > width + 60 || y < -60 || y > height + 60) {
+          if (started) { ctx.lineTo(x, y); }
+          continue;
+        }
+        if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
     }
   }
   drawReferenceCities();
-  // connection lines from origin to current results (schematic)
-  const o = state.origin.station && state.data ? state.data.origin : null;
-  if (o && state.data) {
-    const ocoord = state.origin.coords || originCoords();
-    if (ocoord) {
-      const list = currentMapItems().slice(0, 60);
-      ctx.save();
-      ctx.lineCap = "round";
-      for (const it of list) {
-        if (!it.coords) continue;
-        const a = project(ocoord), b = project(it.coords);
-        ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]);
-        ctx.strokeStyle = "rgba(164,232,213,.20)"; ctx.lineWidth = 1; ctx.stroke();
-      }
-      ctx.restore();
+  // railway channel: direct rides from the origin, drawn under markers and faded
+  if (state.data && state.data.edges) {
+    const ocoord = originCoords();
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.strokeStyle = "rgba(164,232,213,.30)";
+    ctx.lineWidth = 1.1;
+    for (const [, sid] of state.data.edges) {
+      const st = state.stationCoords && state.stationCoords[sid];
+      if (!st || !ocoord) continue;
+      const a = project(ocoord), b = project(st);
+      ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
     }
+    ctx.restore();
   }
   drawMarkers();
 }
@@ -361,6 +366,14 @@ async function selectOrigin(city, station) {
   await reload();
 }
 
+function stationCoordLookup(sid) {
+  const res = state.data;
+  if (!res) return null;
+  for (const stn of (res.stations || [])) if (stn.id === sid) return stn.coords;
+  for (const c of (res.cities || [])) for (const stn of (c.stations || [])) if (stn.id === sid) return stn.coords;
+  return null;
+}
+
 /* ---------------- data loading ---------------- */
 async function reload() {
   if (!state.origin.city) return;
@@ -369,6 +382,12 @@ async function reload() {
     const res = await api("/api/origin", params);
     state.data = res;
     state.dates = res.dates;
+    state.stationCoords = {};
+    for (const stn of (res.stations || [])) state.stationCoords[stn.id] = stn.coords;
+    // stations that appear in edges but not in the current view also need coords for lines
+    for (const [sid, coords] of Object.entries(res.edgeStations || {})) {
+      if (!state.stationCoords[sid]) state.stationCoords[sid] = coords;
+    }
     state.origin = Object.assign({}, state.origin, {
       name: res.origin.name, province: res.origin.province, station: res.origin.station,
       stationName: res.origin.stationName, stations: res.origin.stations,
@@ -568,9 +587,10 @@ new ResizeObserver(resizeMap).observe(mapStage);
 /* ---------------- boot ---------------- */
 async function boot() {
   try {
-    const [meta, geo] = await Promise.all([api("/api/meta"), api("/api/geo")]);
+    const [meta, geo, borders] = await Promise.all([api("/api/meta"), api("/api/geo"), api("/api/borders")]);
     state.meta = meta;
     state.geo = geo;
+    state.borders = borders.rings || [];
     $("about-snapshot").textContent = "快照发布于 " + meta.snapshot + "，覆盖 " + meta.dates[0] + " 至 " + meta.dates[meta.dates.length - 1] + " 的直达车次记录。";
     // initial origin from URL hash or default Shijiazhuang
     let cityId = "130100";
