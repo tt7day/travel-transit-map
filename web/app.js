@@ -126,22 +126,50 @@ function drawMap() {
     }
   }
   drawReferenceCities();
-  // railway channel: direct rides from the origin, drawn under markers and faded
-  if (state.data && state.data.edges) {
-    const ocoord = originCoords();
-    ctx.save();
-    ctx.lineCap = "round";
-    ctx.strokeStyle = "rgba(164,232,213,.30)";
-    ctx.lineWidth = 1.1;
-    for (const [, sid] of state.data.edges) {
-      const st = state.stationCoords && state.stationCoords[sid];
-      if (!st || !ocoord) continue;
-      const a = project(ocoord), b = project(st);
-      ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
-    }
-    ctx.restore();
-  }
+  drawRailLines(width, height);
   drawMarkers();
+}
+
+/* Railway channels: the full stop chain of every long-distance train that
+ * serves the origin — drawn like the handover map (dark casing + mint line). */
+function drawRailLines(width, height) {
+  const net = state.data && state.data.lines;
+  if (!net || !net.length) return;
+  const coords = state.stationCoords || {};
+  // net[0] = active direct trains (serving the origin within 180 min)
+  // net[1] = background network (other trains in the snapshot), drawn lighter
+  const layers = [
+    { lines: net[1] || [], casing: "rgba(5,29,28,.55)", color: "rgba(140,196,180,.42)", casingWidth: 2.2, width: 0.9 },
+    { lines: net[0] || [], casing: "rgba(5,29,28,.9)", color: "#a4e8d5", casingWidth: 3.6, width: 1.6 },
+  ];
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  for (const layer of layers) {
+    const paths = [];
+    for (const [, , chain] of layer.lines) {
+      const pts = [];
+      for (const [sid] of chain) {
+        const c = coords[sid];
+        if (c) pts.push(project(c));
+      }
+      if (pts.length >= 2) paths.push(pts);
+    }
+    if (!paths.length) continue;
+    const path = () => {
+      ctx.beginPath();
+      for (const pts of paths) pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+    };
+    path();
+    ctx.strokeStyle = layer.casing;
+    ctx.lineWidth = layer.casingWidth;
+    ctx.stroke();
+    path();
+    ctx.strokeStyle = layer.color;
+    ctx.lineWidth = layer.width;
+    ctx.stroke();
+  }
+  ctx.restore();
 }
 
 function originCoords() {
@@ -388,6 +416,8 @@ async function reload() {
     for (const [sid, coords] of Object.entries(res.edgeStations || {})) {
       if (!state.stationCoords[sid]) state.stationCoords[sid] = coords;
     }
+    // origin coords must exist for lines even when it is not a destination
+    if (res.origin && res.origin.coords) state.stationCoords[res.origin.station] = state.stationCoords[res.origin.station] || res.origin.coords;
     state.origin = Object.assign({}, state.origin, {
       name: res.origin.name, province: res.origin.province, station: res.origin.station,
       stationName: res.origin.stationName, stations: res.origin.stations,

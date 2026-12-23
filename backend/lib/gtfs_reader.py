@@ -77,24 +77,26 @@ def read_window(gtfs_zip, today=None, window_days=14, prefixes="GDC", max_hop=30
             continue
         dep_raw = to_minutes(first["departure_time"])
         day_offset, depart = divmod(dep_raw, 1440)
-        seq = []
-        for r in rows[1:]:
+        # full stop chain (for drawing the train's route on the map)
+        chain = []
+        for r in rows:
             if r["stop_id"] not in stops:
                 continue
             arr = to_minutes(r["arrival_time"])
-            offset = arr - dep_raw
-            if offset <= 0:
+            if arr < dep_raw:
                 continue
-            if offset > max_hop:
-                break
-            seq.append((r["stop_id"], offset))
+            chain.append([r["stop_id"], arr - dep_raw])
+        if not chain:
+            continue
+        seq = [(sid, off) for sid, off in chain[1:] if 0 < off <= max_hop]
         if not seq:
             continue
         run_days = sorted({iso(d, day_offset) for d in days})
         run_days = [d for d in run_days if d in want]
         if not run_days:
             continue
-        trips.append({"route": route, "origin_stop": first["stop_id"], "depart": depart, "stops": seq, "days": run_days})
+        trips.append({"route": route, "origin_stop": first["stop_id"], "depart": depart, "stops": seq,
+                      "chain": chain, "days": run_days})
     return {"window": window, "feed_info": feed_info, "stops": stops, "trips": trips, "win_index": win_index}
 
 

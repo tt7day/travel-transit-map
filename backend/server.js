@@ -103,22 +103,41 @@ function parseLimit(v) {
   return ["60", "120", "180"].includes(String(v)) ? String(v) : "180";
 }
 
-const edgeCache = new Map();
+const lineCache = new Map();
 
-/** Distinct direct edges (origin,arrival) in the snapshot, with one representative train time. */
-function networkEdges(snapshot, originStop) {
-  if (edgeCache.has(originStop)) return edgeCache.get(originStop);
-  const seen = new Map();
-  const rows = snapshot.__byOrigin.get(originStop) || [];
-  for (const r of rows) {
-    if (r[2] <= 0 || r[2] > snapshot.__max) continue;
-    const key = r[0] + ">" + r[1];
-    if (!seen.has(key) || r[2] < seen.get(key)[2]) seen.set(key, r);
+/** Full stop chains of the long-distance trains that serve the origin, for map drawing.
+ * Returns {lines:[[route,depart,[[stopId,offset],...]],...], coords:{stopId:[lon,lat]}} */
+function networkLines(snapshot, originStop) {
+  const cacheKey = (snapshot.__meta ? snapshot.__meta.id : "") + "|" + originStop;
+  if (lineCache.has(cacheKey)) return lineCache.get(cacheKey);
+  // active: trains giving a direct ride from the origin within 180 minutes
+  // background: every other train passing through the origin within the map
+  const all = snapshot.__linesIndex || null;
+  const activeKeys = new Set();
+  for (const r of snapshot.__byOrigin.get(originStop) || []) {
+    if (r[2] > 0 && r[2] <= snapshot.__max) activeKeys.add(r[3] + "|" + r[4]);
   }
-  const out = [...seen.values()].slice(0, 160).map((r) => [r[0], r[1], r[2]]);
-  edgeCache.set(originStop, out);
-  if (edgeCache.size > 50) edgeCache.delete(edgeCache.keys().next().value);
-  return out;
+  const active = [];
+  const background = [];
+  const coords = {};
+  if (all) {
+    for (const [key, ch] of all) {
+      if (!ch || ch.length < 3) continue;
+      if (!ch.some(([sid]) => sid === originStop)) continue;
+      const item = [key.split("|")[0], Number(key.split("|")[1]), ch];
+      if (activeKeys.has(key)) active.push(item); else background.push(item);
+      for (const [sid] of ch) {
+        if (!coords[sid]) {
+          const st = snapshot.stations[sid];
+          if (st) coords[sid] = [st[1], st[2]];
+        }
+      }
+    }
+  }
+  const result = { lines: [active.slice(0, 400), background.slice(0, 500)], coords };
+  lineCache.set(cacheKey, result);
+  if (lineCache.size > 40) lineCache.delete(lineCache.keys().next().value);
+  return result;
 }
 
 function respondOrigin(snapshot, geo, cityId, station, opt) {
@@ -133,12 +152,9 @@ function respondOrigin(snapshot, geo, cityId, station, opt) {
   const view = opt.view === "city" ? result.cities : result.stations;
   // schematic line network: direct edges between stations that appear together
   // on a direct train within the snapshot (multi-stop routes), capped for size.
-  const edges = networkEdges(snapshot, station);
-  const edgeStations = {};
-  for (const [, sid] of edges) {
-    const st = snapshot.stations[sid];
-    if (st) edgeStations[sid] = [st[1], st[2]];
-  }
+  const net = networkLines(snapshot, station);
+  const edges = null;
+  const edgeStations = net.coords;
   return {
     origin: {
       city: city.id, name: city.name, province: city.province, station,
@@ -151,7 +167,7 @@ function respondOrigin(snapshot, geo, cityId, station, opt) {
     date: opt.date, limit: opt.limit, kind: !!opt.kind, sort: opt.sort, query: opt.query || "",
     stations: result.stations.map((s) => ({ id: s.id, name: s.name, coords: s.coords, city: s.city, cityName: s.cityName, cityProvince: s.cityProvince, fastest: s.fastest, count: s.count, trips: s.trips })),
     cities: result.cities.map((c) => ({ id: c.id, name: c.name, province: c.province, coords: c.coords, fastest: c.fastest, stations: c.stations.map((s) => ({ id: s.id, name: s.name, fastest: s.fastest })) })),
-    edges,
+    lines: net.lines,
     edgeStations,
     result: view.map((x) => x.id),
   };

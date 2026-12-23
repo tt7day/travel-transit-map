@@ -79,31 +79,38 @@ def build_snapshot(gtfs_zip, geo: dict, today=None, source_url: str = "",
         hops = [(sid, off) for sid, off in trip["stops"] if 0 < off <= max_minutes]
         if not hops:
             continue
-        # each hop starts at a stop of the trip (including the first stop)
-        # and ends at a later stop within max_minutes
-        for i in range(len(hops) + 1):
-            if i == 0:
-                start_stop, start_off = origin, 0
-            else:
-                start_stop, start_off = hops[i - 1]
-            for sid, off in hops[i:]:
+        # A direct ride may start at ANY stop of the train (not only its first
+        # stop): use the full stop chain and every later stop within max_minutes.
+        chain = [(origin, 0)] + [(sid, off) for sid, off in trip["stops"]]
+        for i, (start_stop, start_off) in enumerate(chain):
+            for sid, off in chain[i + 1:]:
                 elapsed = off - start_off
                 if elapsed <= 0:
                     continue
+                if elapsed > max_minutes:
+                    break
                 if sid == start_stop:
                     continue
                 rows[(start_stop, sid, elapsed, route, base + start_off)] |= mask
-        for sid, _ in hops:
-            if sid not in stations:
-                s = stops_all.get(sid)
+                if sid not in stations:
+                    s = stops_all.get(sid)
+                    if s:
+                        stations[sid] = s
+                        station_city[sid] = city_for(sid, s[0])
+            if start_stop not in stations:
+                s = stops_all.get(start_stop)
                 if s:
-                    stations[sid] = s
-                    station_city[sid] = city_for(sid, s[0])
-        if origin not in stations:
-            s = stops_all.get(origin)
-            if s:
-                stations[origin] = s
-                station_city[origin] = city_for(origin, s[0])
+                    stations[start_stop] = s
+                    station_city[start_stop] = city_for(start_stop, s[0])
+
+    # full stop chains per (route, depart) for drawing the route on the map
+    chains = {}
+    for trip in reading["trips"]:
+        key = (trip["route"], trip["depart"])
+        ch = tuple((sid, off) for sid, off in trip["chain"])
+        if key not in chains:
+            chains[key] = ch
+    lines = [[r, d, [[sid, off] for sid, off in ch]] for (r, d), ch in sorted(chains.items())]
 
     departures = [[o, a, el, r, d, m] for (o, a, el, r, d), m in rows.items()]
     departures.sort(key=lambda r: (r[0], r[2], r[4], r[3]))
@@ -129,6 +136,7 @@ def build_snapshot(gtfs_zip, geo: dict, today=None, source_url: str = "",
         "cities": cities,
         "departures": departures,
         "arrivals": arrivals,
+        "lines": lines,
     }
 
 

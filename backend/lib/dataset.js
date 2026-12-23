@@ -31,6 +31,12 @@ function createDataset(storage, meta) {
     const snapshot = JSON.parse(zlib.gunzipSync(buf).toString("utf8"));
     snapshot.__meta = { id: cur.id, key: cur.key };
     core.prep(snapshot);
+    if (Array.isArray(snapshot.lines)) {
+      const index = new Map();
+      for (const [route, depart, chain] of snapshot.lines) index.set(route + "|" + depart, chain);
+      snapshot.__linesIndex = index;
+      delete snapshot.lines;
+    }
     cache = { id: cur.id, snapshot, at: Date.now() };
     return snapshot;
   }
