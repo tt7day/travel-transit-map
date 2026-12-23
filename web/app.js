@@ -127,49 +127,131 @@ function drawMap() {
   }
   drawReferenceCities();
   drawRailLines(width, height);
+  drawNetworkStations(width, height);
   drawMarkers();
 }
 
-/* Railway channels: the full stop chain of every long-distance train that
- * serves the origin — drawn like the handover map (dark casing + mint line). */
-function drawRailLines(width, height) {
-  const net = state.data && state.data.lines;
-  if (!net || !net.length) return;
+/* Fixed railway base map: one polyline per deduplicated track section
+ * (segments), drawn once in a uniform light-cyan solid line. The network does
+ * not depend on date / time filters — only the coloured station markers do. */
+function railSegments() {
+  // use the deduplicated segment list only (each track section once)
+  const res = state.data;
+  if (!res || !res.segments) return [];
   const coords = state.stationCoords || {};
-  // net[0] = active direct trains (serving the origin within 180 min)
-  // net[1] = background network (other trains in the snapshot), drawn lighter
-  const layers = [
-    { lines: net[1] || [], casing: "rgba(5,29,28,.55)", color: "rgba(140,196,180,.42)", casingWidth: 2.2, width: 0.9 },
-    { lines: net[0] || [], casing: "rgba(5,29,28,.9)", color: "#a4e8d5", casingWidth: 3.6, width: 1.6 },
-  ];
+  const out = [];
+  for (const [a, b] of res.segments) {
+    const ca = coords[a], cb = coords[b];
+    if (ca && cb) out.push([project(ca), project(cb)]);
+  }
+  return out;
+}
+
+function drawRailLines(width, height) {
+  const segs = railSegments();
+  if (!segs.length) return;
   ctx.save();
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
-  for (const layer of layers) {
-    const paths = [];
-    for (const [, , chain] of layer.lines) {
-      const pts = [];
-      for (const [sid] of chain) {
-        const c = coords[sid];
-        if (c) pts.push(project(c));
-      }
-      if (pts.length >= 2) paths.push(pts);
+  const path = () => {
+    ctx.beginPath();
+    for (const [[x1, y1], [x2, y2]] of segs) { ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); }
+  };
+  path();
+  ctx.strokeStyle = "rgba(5,29,28,.85)";
+  ctx.lineWidth = 3.2;
+  ctx.stroke();
+  path();
+  ctx.strokeStyle = "#a4e8d5";
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+  ctx.restore();
+}
+
+/* Station names along the base network, revealed progressively with zoom.
+ * Labels prefer the nearest empty spot beside the station dot; a short thin
+ * grey leader is drawn only when the label has to be pushed away. */
+function drawNetworkStations(width, height) {
+  const res = state.data;
+  if (!res || !res.edgeStations) return;
+  const coords = state.stationCoords || {};
+  const names = state.labelStations || {};
+  const dest = new Set((res.stations || []).map((s) => s.id));
+  const origin = state.origin.station;
+  // skip stations that already carry an HTML destination caption (they show the
+  // name + fastest minutes; a duplicate canvas name would just be noise)
+  const captionIds = new Set();
+  if (state.captionedIds) for (const id of state.captionedIds) captionIds.add(id);
+  const tiers = [];
+  for (const sid of Object.keys(coords)) {
+    if (sid === origin || captionIds.has(sid)) continue;
+    const nm = names[sid] ? names[sid][0] : "";
+    // only meaningful station names (skip codes such as "SMV" that have no Chinese name)
+    if (!nm || !/[\u4e00-\u9fff]/.test(nm)) continue;
+    tiers.push({ sid, name: nm, coords: coords[sid], major: dest.has(sid) });
+  }
+  tiers.sort((a, b) => (a.major === b.major ? a.name.length - b.name.length : a.major ? -1 : 1));
+  // progressive reveal: 城市层 show only major destination stations, 车站层 half, 继续放大 all
+  const limit = camera.zoom >= 3 ? tiers.length : camera.zoom >= stationLayerZoom ? Math.min(tiers.length, 70) : Math.min(tiers.length, 26);
+  const placed = [];
+  const segs = railSegments();
+  state.stationLabelBoxes = [];
+  ctx.save();
+  ctx.font = "600 10px sans-serif";
+  ctx.textBaseline = "middle";
+  ctx.textAlign = "left";
+  let count = 0;
+  for (const t of tiers) {
+    if (count >= limit) break;
+    const [x, y] = project(t.coords);
+    if (x < 14 || x > width - 14 || y < 14 || y > height - 14) continue;
+    if (count >= limit) break;
+    const tw = measureName(t.sid, t.name).width;
+    const box = placeLabel(x, y, tw, 11, placed, segs);
+    if (!box) continue;
+    placed.push(box);
+    state.stationLabelBoxes.push(box);
+    count++;
+    const w = box[2] - box[0], h = box[3] - box[1];
+    const cx = box[0] + w / 2, cy = box[1] + h / 2;
+    const moved = Math.abs(cx - x) > 12 || Math.abs(cy - y) > 12;
+    if (moved) {
+      // thin, pale grey leader from the dot to the label edge (closest point)
+      const px = Math.max(box[0] + 2, Math.min(x, box[2] - 2));
+      const py = Math.max(box[1] + 2, Math.min(y, box[3] - 2));
+      ctx.strokeStyle = "rgba(210,222,216,.55)";
+      ctx.lineWidth = 0.6;
+      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(px, py); ctx.stroke();
     }
-    if (!paths.length) continue;
-    const path = () => {
-      ctx.beginPath();
-      for (const pts of paths) pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
-    };
-    path();
-    ctx.strokeStyle = layer.casing;
-    ctx.lineWidth = layer.casingWidth;
-    ctx.stroke();
-    path();
-    ctx.strokeStyle = layer.color;
-    ctx.lineWidth = layer.width;
-    ctx.stroke();
+    ctx.fillStyle = "rgba(212,231,219,.86)";
+    ctx.fillText(t.name, box[0] + 1, box[1] + h / 2 - 0.5);
   }
   ctx.restore();
+}
+
+function segmentHitsBox(x1, y1, x2, y2, box) {
+  const minX = Math.min(x1, x2), maxX = Math.max(x1, x2), minY = Math.min(y1, y2), maxY = Math.max(y1, y2);
+  if (maxX < box[0] || minX > box[2] || maxY < box[1] || minY > box[3]) return false;
+  // coarse: test the segment against the padded rectangle by sampling its bbox overlap + line test
+  const [left, top, right, bottom] = box;
+  if (left <= x1 && x1 <= right && top <= y1 && y1 <= bottom) return true;
+  const dx = x2 - x1, dy = y2 - y1;
+  const t1 = dx !== 0 ? (left - x1) / dx : 0, t2 = dx !== 0 ? (right - x1) / dx : 1;
+  const t3 = dy !== 0 ? (top - y1) / dy : 0, t4 = dy !== 0 ? (bottom - y1) / dy : 1;
+  const tMin = Math.max(Math.min(t1, t2), Math.min(t3, t4));
+  const tMax = Math.min(Math.max(t1, t2), Math.max(t3, t4));
+  return tMin <= tMax;
+}
+
+const nameCache = new Map();
+function measureName(sid, text) {
+  const key = sid + "|" + text;
+  if (nameCache.has(key)) return nameCache.get(key);
+  ctx.font = "600 10px sans-serif";
+  const w = ctx.measureText(text || sid).width;
+  const r = { text: text || sid, width: w };
+  nameCache.set(key, r);
+  return r;
 }
 
 function originCoords() {
@@ -261,6 +343,7 @@ function drawMarkers() {
   const occupied = controls.map((e) => e.getBoundingClientRect())
     .filter((r) => r.width && r.height)
     .map((r) => [r.left - stageBounds.left - 4, r.top - stageBounds.top - 4, r.right - stageBounds.left + 4, r.bottom - stageBounds.top + 4]);
+  if (state.stationLabelBoxes) for (const b of state.stationLabelBoxes) occupied.push(b);
   const items = currentMapItems();
   const points = [];
   const oc = originCoords();
@@ -274,6 +357,7 @@ function drawMarkers() {
     if (m.x >= 8 && m.x <= width - 8 && m.y >= 8 && m.y <= height - 8) points.push(m);
   }
   markers.replaceChildren(...points.map((p) => p.el));
+  state.captionedIds = new Set(points.filter((p) => !p.isOrigin && p.el.dataset.destination).map((p) => p.el.dataset.destination));
   for (const p of points) {
     p.labelWidth = p.caption.offsetWidth;
     p.labelHeight = p.caption.offsetHeight;
@@ -295,18 +379,20 @@ function drawMarkers() {
   ctx.restore();
 }
 
-function placeLabel(x, y, w, h, occupied) {
+function placeLabel(x, y, w, h, occupied, segs) {
   const { width, height } = camera;
-  for (const gap of [12, 23, 36, 52, 69]) {
+  // try nearest-first: right, left, above, below, then the four corners at increasing distance
+  for (const gap of [9, 14, 21, 30, 42, 56]) {
     const positions = [
       [x + gap, y - h / 2], [x - gap - w, y - h / 2],
       [x - w / 2, y - gap - h], [x - w / 2, y + gap],
       [x + gap, y - gap - h], [x - gap - w, y - gap - h], [x + gap, y + gap], [x - gap - w, y + gap],
     ];
     for (const [left, top] of positions) {
-      const box = [left - 2, top - 2, left + w + 2, top + h + 2];
+      const box = [left - 1, top - 1, left + w + 1, top + h + 1];
       if (box[0] < 3 || box[1] < 3 || box[2] > width - 3 || box[3] > height - 3) continue;
       if (occupied.some((o) => boxOverlap(box, o))) continue;
+      if (segs && gap <= 14 && segs.some(([[x1, y1], [x2, y2]]) => segmentHitsBox(x1, y1, x2, y2, box))) continue;
       return box;
     }
   }
@@ -389,6 +475,7 @@ async function selectOrigin(city, station) {
   if (!city) return;
   closeOriginPanel();
   state.origin = { city: city.id, name: city.name, province: city.province || "", coords: city.coords || null, station: "?" };
+  state.stationCoords = {}; state.labelStations = {}; state.stationCity = {};
   // update URL hash for sharing
   history.replaceState(null, "", "#city=" + encodeURIComponent(city.id));
   await reload();
@@ -412,6 +499,15 @@ async function reload() {
     state.dates = res.dates;
     state.stationCoords = {};
     for (const stn of (res.stations || [])) state.stationCoords[stn.id] = stn.coords;
+    state.lineChains = res.lines || [];
+    state.lineSegs = res.segments || [];
+    state.labelStations = state.labelStations || {};
+    state.stationCity = state.stationCity || {};
+    for (const [sid, coords] of Object.entries(res.edgeStations || {})) {
+      if (!state.stationCoords[sid]) state.stationCoords[sid] = coords;
+    }
+    for (const [sid, name] of Object.entries(res.stationNames || {})) state.labelStations[sid] = [name];
+    for (const [sid, cid] of Object.entries(res.stationCity || {})) state.stationCity[sid] = cid;
     // stations that appear in edges but not in the current view also need coords for lines
     for (const [sid, coords] of Object.entries(res.edgeStations || {})) {
       if (!state.stationCoords[sid]) state.stationCoords[sid] = coords;

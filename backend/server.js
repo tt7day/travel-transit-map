@@ -23,6 +23,22 @@ const { createMeta } = require("./lib/meta");
 const { createDataset } = require("./lib/dataset");
 const core = require("./lib/query_core");
 
+/* Fixed railway base network (from the upstream lines list, mapped to GTFS stop ids).
+ * Loaded once at startup; independent of date / time filters. */
+let RAIL_LINES = null;
+let RAIL_SEGMENTS = null;
+function loadRailLines() {
+  if (RAIL_LINES) return;
+  const f = path.join(__dirname, "data", "rail-lines.json");
+  if (!fs.existsSync(f)) { RAIL_LINES = { lines: {}, coords: {}, segments: [] }; RAIL_SEGMENTS = []; return; }
+  const d = JSON.parse(fs.readFileSync(f, "utf8"));
+  const st = d.stations || {};
+  const coords = d.coords || {};
+  for (const [sid, stn] of Object.entries(st)) coords[sid] = [stn[1], stn[2]];
+  RAIL_LINES = { lines: d.lines || {}, coords };
+  RAIL_SEGMENTS = d.segments || [];
+}
+
 ensureDirs();
 const storage = createStorage();
 const meta = createMeta();
@@ -105,36 +121,53 @@ function parseLimit(v) {
 
 const lineCache = new Map();
 
-/** Full stop chains of the long-distance trains that serve the origin, for map drawing.
- * Returns {lines:[[route,depart,[[stopId,offset],...]],...], coords:{stopId:[lon,lat]}} */
+/** Same rectangle the H5 map frames for a given origin city. */
+function viewRectFor(snapshot, originStop) {
+  const city = snapshot.station_city[originStop] || "";
+  if (city === "130100") return [103, 28, 128, 44];
+  return [73, 18, 135, 53.6];
+}
+
+/** Fixed railway base network for a given origin: rail lines from the
+ * upstream line list mapped to GTFS stop ids, cropped to the map view.
+ * Returns {lines: [[stationIds...], ...], coords: {sid:[lon,lat]}}. */
 function networkLines(snapshot, originStop) {
   const cacheKey = (snapshot.__meta ? snapshot.__meta.id : "") + "|" + originStop;
   if (lineCache.has(cacheKey)) return lineCache.get(cacheKey);
-  // active: trains giving a direct ride from the origin within 180 minutes
-  // background: every other train passing through the origin within the map
-  const all = snapshot.__linesIndex || null;
-  const activeKeys = new Set();
-  for (const r of snapshot.__byOrigin.get(originStop) || []) {
-    if (r[2] > 0 && r[2] <= snapshot.__max) activeKeys.add(r[3] + "|" + r[4]);
-  }
-  const active = [];
-  const background = [];
+  loadRailLines();
+  const snapCoords = {};
+  for (const [sid, v] of Object.entries(snapshot.stations || {})) snapCoords[sid] = [v[1], v[2]];
+  const o = snapshot.stations[originStop];
+  const [W, S, E, N] = viewRectFor(snapshot, originStop);
+  const inView = (sid) => {
+    const c = RAIL_LINES.coords[sid] || snapCoords[sid];
+    return c && c[0] >= W && c[0] <= E && c[1] >= S && c[1] <= N;
+  };
+  // Every ordered line is a polyline; segments are the deduplicated set of
+  // track sections (a section shared by many trains appears once).
+  const lines = [];
   const coords = {};
-  if (all) {
-    for (const [key, ch] of all) {
-      if (!ch || ch.length < 3) continue;
-      if (!ch.some(([sid]) => sid === originStop)) continue;
-      const item = [key.split("|")[0], Number(key.split("|")[1]), ch];
-      if (activeKeys.has(key)) active.push(item); else background.push(item);
-      for (const [sid] of ch) {
-        if (!coords[sid]) {
-          const st = snapshot.stations[sid];
-          if (st) coords[sid] = [st[1], st[2]];
-        }
-      }
-    }
+  for (const seq of Object.values(RAIL_LINES.lines)) {
+    if (!seq.some(inView)) continue;
+    lines.push(seq);
+    for (const sid of seq) if (!coords[sid]) coords[sid] = RAIL_LINES.coords[sid] || snapCoords[sid];
   }
-  const result = { lines: [active.slice(0, 400), background.slice(0, 500)], coords };
+  const segments = [];
+  for (const [a, b] of RAIL_SEGMENTS) {
+    if (!inView(a) && !inView(b)) continue;
+    segments.push([a, b]);
+  }
+  const names = {};
+  const cityOf = {};
+  for (const sid of Object.keys(coords)) {
+    const a = RAIL_LINES.names && RAIL_LINES.names[sid];
+    const b = snapshot.stations[sid];
+    // only include real names; stations without a Chinese name are skipped
+    const nm = (a && a !== sid ? a : "") || (b && b[0] !== sid ? b[0] : "");
+    if (nm && /[\u4e00-\u9fff]/.test(nm)) names[sid] = nm;
+    cityOf[sid] = snapshot.station_city[sid] || "";
+  }
+  const result = { lines, segments, coords, names, cityOf };
   lineCache.set(cacheKey, result);
   if (lineCache.size > 40) lineCache.delete(lineCache.keys().next().value);
   return result;
@@ -168,7 +201,10 @@ function respondOrigin(snapshot, geo, cityId, station, opt) {
     stations: result.stations.map((s) => ({ id: s.id, name: s.name, coords: s.coords, city: s.city, cityName: s.cityName, cityProvince: s.cityProvince, fastest: s.fastest, count: s.count, trips: s.trips })),
     cities: result.cities.map((c) => ({ id: c.id, name: c.name, province: c.province, coords: c.coords, fastest: c.fastest, stations: c.stations.map((s) => ({ id: s.id, name: s.name, fastest: s.fastest })) })),
     lines: net.lines,
+    segments: net.segments,
     edgeStations,
+    stationNames: net.names,
+    stationCity: net.cityOf,
     result: view.map((x) => x.id),
   };
 }
