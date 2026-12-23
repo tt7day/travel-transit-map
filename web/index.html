@@ -53,7 +53,7 @@
       <button type="button" data-limit="120" aria-pressed="false">2 小时内</button>
       <button type="button" data-limit="180-only" aria-pressed="false">2–3 小时</button>
     </div>
-    <label class="date-wrap"><span class="sr-only">乘车日期</span><select id="date"><option value="-1">全部开行日</option></select></label>
+    <label class="date-wrap"><span class="sr-only">乘车日期</span><select id="date"><option value="-1">全部日期</option></select></label>
     <button id="g-only" class="type-filter" type="button" aria-pressed="false"><span class="check" aria-hidden="true"></span>仅 G 字头</button>
   </section>
   <section class="origin-stations" id="origin-stations" aria-label="出发车站"></section>
@@ -93,7 +93,7 @@
       <div class="result-list" id="result-list"></div>
     </section>
   </section>
-  <footer class="page-footer"><span><span class="snapshot-dot"></span>时刻表快照 <span id="snapshot-date"></span></span><span>实际开行与余票以 <a href="https://kyfw.12306.cn/otn/leftTicket/init" target="_blank" rel="noopener noreferrer">铁路 12306 ↗</a> 为准</span></footer>
+  <footer class="page-footer"><span><span class="snapshot-dot"></span>直达车次与车次时间</span><span>时刻表 <span id="snapshot-date"></span></span></footer>
 </main>
 <dialog id="city-dialog" aria-labelledby="city-title"><div class="dialog-inner" id="city-detail"></div></dialog>
 <dialog id="about-dialog" aria-labelledby="about-title">
@@ -106,13 +106,12 @@
       <li>默认包括快照中的 G、D、C 字头车次。按地区查看时按地级市归并，北京、天津、上海、重庆四个直辖市按市归并。</li>
       <li>地图全览显示主要目的地城市。点一次「＋」进入车站层，继续放大可展开密集站名。站名引线指向站点，青色实线为示意通道。地区标记落在当前最快到达站。</li>
       <li>灰色为当前视野内快照中没有 3 小时内 G、D、C 直达的参考城市，仅供方位参考，不参与目的地统计。</li>
-      <li>快照汇总不同开行日期的车次。最快车次可能只在部分日期开行，出行前请按乘车日期在铁路 12306 核对。</li>
+      <li>快照汇总不同日期的车次，最快车次可能只在部分日期开行，可按乘车日期筛选查看当天的直达车次与车次时间。</li>
     </ul>
     <div class="credits">
       <a id="source-link" target="_blank" rel="noopener noreferrer">中国铁路 GTFS（CC BY 4.0） ↗</a>
       <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">站点坐标 · OpenStreetMap ↗</a>
       <a href="https://datav.aliyun.com/portal/school/atlas/area_selector" target="_blank" rel="noopener noreferrer">行政区划 · DataV GeoAtlas ↗</a>
-      <a href="https://www.12306.cn/" target="_blank" rel="noopener noreferrer">铁路 12306 ↗</a>
     </div>
   </div>
 </dialog>

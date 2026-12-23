@@ -406,7 +406,7 @@ function applyMeta() {
   if (state.dates.length) {
     const sel = $("date");
     if (sel.options.length !== state.dates.length + 1) {
-      sel.innerHTML = '<option value="-1">全部开行日</option>' + state.dates.map((d, i) => '<option value="' + i + '">' + d.slice(5).replace("-", " 月 ") + " 日</option>").join("");
+      sel.innerHTML = '<option value="-1">全部日期</option>' + state.dates.map((d, i) => '<option value="' + i + '">' + d.slice(5).replace("-", " 月 ") + " 日</option>").join("");
       sel.value = String(state.date);
     }
   }
@@ -493,9 +493,8 @@ function openDestination(id) {
     '<h2 id="city-title">' + state.origin.name + " → " + cityName + "</h2>" +
     '<div class="route-summary"><b>最快 ' + fmtDuration(fastest) + "</b><span>" + detailLabel + "</span></div>" +
     (list.length > 1 ? '<label class="station-select">到达站<select id="city-station">' + list.map((s) => '<option value="' + s.id + '">' + s.name + " · " + fmtDuration(s.fastest) + "</option>").join("") + "</select></label>" : "") +
-    '<p id="station-summary"></p><div class="train-list" tabindex="0" aria-label="直达车次"><table><thead><tr><th scope="col">车次</th><th scope="col">' + (state.origin.stationName || "出发") + '发</th><th scope="col">到站</th><th scope="col">车程</th>' + (state.date < 0 ? '<th scope="col">快照开行</th>' : "") + '</tr></thead><tbody id="trip-rows"></tbody></table></div>' +
-    '<p>' + (state.date < 0 ? "选择快照内的乘车日期可查看当天车次。" : "乘车日期 " + state.dates[state.date] + "。") + " 实际开行以铁路 12306 为准。</p>" +
-    '<a class="rail-link" href="https://kyfw.12306.cn/otn/leftTicket/init" target="_blank" rel="noopener noreferrer">前往铁路 12306 核对 ↗</a>';
+    '<p id="station-summary"></p><div class="train-list" tabindex="0" aria-label="直达车次"><table><thead><tr><th scope="col">车次</th><th scope="col">' + (state.origin.stationName || "出发") + '发</th><th scope="col">到站</th><th scope="col">车程</th>' + (state.date < 0 ? '<th scope="col">开行日</th>' : "") + '</tr></thead><tbody id="trip-rows"></tbody></table></div>' +
+    '<p>' + (state.date < 0 ? "选择日期可查看当天车次。" : "乘车日期 " + state.dates[state.date] + "。") + " 以上为直达车次与车次时间。</p>";
   const target = list.length ? list : [pos.station];
   const select = $("city-station");
   if (select) {
@@ -572,7 +571,7 @@ async function boot() {
     const [meta, geo] = await Promise.all([api("/api/meta"), api("/api/geo")]);
     state.meta = meta;
     state.geo = geo;
-    $("about-snapshot").textContent = "快照发布于 " + meta.snapshot + "，覆盖 " + meta.dates[0] + " 至 " + meta.dates[meta.dates.length - 1] + " 的开行记录。";
+    $("about-snapshot").textContent = "快照发布于 " + meta.snapshot + "，覆盖 " + meta.dates[0] + " 至 " + meta.dates[meta.dates.length - 1] + " 的直达车次记录。";
     // initial origin from URL hash or default Shijiazhuang
     let cityId = "130100";
     const m = /city=([0-9a-zA-Z]+)/.exec(location.hash || "");
