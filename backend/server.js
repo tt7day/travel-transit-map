@@ -131,6 +131,32 @@ function viewRectFor(snapshot, originStop) {
 /** Fixed railway base network for a given origin: rail lines from the
  * upstream line list mapped to GTFS stop ids, cropped to the map view.
  * Returns {lines: [[stationIds...], ...], coords: {sid:[lon,lat]}}. */
+function lineNearOrigin(seq, originStop) {
+  // stations of `seq` on both sides of the origin, up to 3 on each side
+  const i = seq.indexOf(originStop);
+  if (i < 0) return seq.slice(0, 6);
+  return seq.slice(Math.max(0, i - 3), i + 4);
+}
+/** A conventional line is a duplicate of a high-speed corridor when its
+ * station names (minus the 东/西/南/北 suffix) match high-speed stations. */
+function overlapsHsNear(stations, hsStations) {
+  if (!stations.length) return false;
+  let hits = 0;
+  for (const sid of stations) {
+    if (hsStations.has(sid)) { hits++; continue; }
+    const nm = (RAIL_LINES.names && RAIL_LINES.names[sid]) || "";
+    if (!nm) continue;
+    const base = nm.replace(/[东西南北]$/, "");
+    // any high-speed station with the same base name nearby?
+    for (const h of hsStations) {
+      const hn = (RAIL_LINES.names && RAIL_LINES.names[h]) || "";
+      if (!hn) continue;
+      if (hn === base || hn.replace(/[东西南北]$/, "") === base) { hits++; break; }
+    }
+  }
+  return hits >= Math.min(3, stations.length);
+}
+
 function networkLines(snapshot, originStop) {
   const cacheKey = (snapshot.__meta ? snapshot.__meta.id : "") + "|" + originStop;
   if (lineCache.has(cacheKey)) return lineCache.get(cacheKey);
@@ -192,9 +218,52 @@ function networkLines(snapshot, originStop) {
     if (kept.length >= 2) lines.push(kept);
   };
   for (const [name, seq] of Object.entries(RAIL_LINES.lines)) if (isHS.test(name)) addLine(seq);
+  // Conventional lines: only add a section when BOTH endpoints are outside
+  // the high-speed network (new connections only). Sections touching a
+  // high-speed station are the old parallel alignment (e.g. 京广线 邢台/邯郸
+  // next to 京广高速线 邢台东/邯郸东) and must not be drawn a second time.
+  // Conventional lines: skip any line that parallels a high-speed corridor —
+  // detected by line NAME (京广线 vs 京广高速线, 京沪线 vs 京沪高速线, 石太线 vs
+  // 石太客专线, 石德线 vs 石济客专线 …): strip the line-type suffix from both
+  // and compare the corridor prefix. Remaining conventional lines only add
+  // sections whose endpoints are outside the high-speed network.
+  const hsStations = RAIL_LINES.hsStations;
+  const namesLikeHs = (sid) => {
+    if (hsStations.has(sid)) return true;
+    const nm = (RAIL_LINES.names && RAIL_LINES.names[sid]) || "";
+    if (!nm) return false;
+    const base = nm.replace(/[东西南北]$/, "");
+    for (const h of hsStations) {
+      const hn = (RAIL_LINES.names && RAIL_LINES.names[h]) || "";
+      if (hn && (hn === base || hn.replace(/[东西南北]$/, "") === base)) return true;
+    }
+    return false;
+  };
+  const corridorOf = (name) => name
+    .replace(/(高速线|客运专线|客专线|城际线|线)$/, "")
+    .replace(/(京沈段|京哈段|赣深段|武宜段|常长段|渝常段|绍台段|梅龙段|西吴段|南玉段|牡佳段|沪宁沿江)$/, "");
+  if (!RAIL_LINES.hsCorridors) {
+    const corridors = new Set();
+    for (const name of Object.keys(RAIL_LINES.lines)) {
+      if (isHS.test(name)) corridors.add(corridorOf(name));
+    }
+    RAIL_LINES.hsCorridors = corridors;
+  }
   for (const [name, seq] of Object.entries(RAIL_LINES.lines)) {
     if (isHS.test(name)) continue;
-    addLine(seq);
+    if (RAIL_LINES.hsCorridors.has(corridorOf(name))) continue; // old alignment of an HS corridor
+    // belt and braces: if the line shares a long stretch of stations with a
+    // high-speed corridor around this origin, it is the same corridor again
+    // (e.g. 京广线 邢台/邯郸 duplicates 京广高速线 邢台东/邯郸东)
+    if (overlapsHsNear(lineNearOrigin(seq, originStop), hsStations)) continue;
+    const kept = [];
+    for (let i = 0; i < seq.length - 1; i++) {
+      const a = seq[i], b = seq[i + 1];
+      if (!(inCircle(a) || inCircle(b))) continue;
+      if (hsStations.has(a) || hsStations.has(b)) continue;
+      if (addSeg(a, b)) { if (!kept.includes(a)) kept.push(a); if (!kept.includes(b)) kept.push(b); }
+    }
+    if (kept.length >= 2) lines.push(kept);
   }
   // Some trains serve a station that is not listed on the curated line
   // (e.g. through-running on a different corridor). Add exactly the
@@ -222,14 +291,28 @@ function networkLines(snapshot, originStop) {
       adj.get(seq[i + 1]).push(seq[i]);
     }
   }
-  // shortest path on the curated line graph (BFS)
-  const bfs = (from, to) => {
+  // Prefer the high-speed network when routing between two stops of a train:
+  // a train stopping at a conventional station (e.g. D89 石家庄→邢台→邯郸 on
+  // the old 京广线) must not pull the conventional alignment onto the map when
+  // the high-speed corridor already connects both ends (石家庄→高邑西→邢台东→邯郸东).
+  // BFS: high-speed edges first; conventional edges only used when no HS path exists.
+  const hsAdj = new Map();
+  for (const [name, seq] of Object.entries(RAIL_LINES.lines)) {
+    if (!isHS.test(name)) continue;
+    for (let i = 0; i < seq.length - 1; i++) {
+      const a = seq[i], b = seq[i + 1];
+      if (!hsAdj.has(a)) hsAdj.set(a, []);
+      if (!hsAdj.has(b)) hsAdj.set(b, []);
+      hsAdj.get(a).push(b); hsAdj.get(b).push(a);
+    }
+  }
+  const bfsOn = (graph, from, to) => {
     const prev = new Map([[from, null]]);
     const q = [from];
     while (q.length) {
       const cur = q.shift();
       if (cur === to) break;
-      for (const n of adj.get(cur) || []) {
+      for (const n of graph.get(cur) || []) {
         if (prev.has(n)) continue;
         prev.set(n, cur);
         q.push(n);
@@ -240,6 +323,7 @@ function networkLines(snapshot, originStop) {
     for (let cur = to; cur !== null; cur = prev.get(cur)) path.push(cur);
     return path.reverse();
   };
+  const bfs = (from, to) => bfsOn(hsAdj, from, to) || bfsOn(adj, from, to);
   const drawn = new Set(segments.map(([a, b]) => adjKey(a, b)));
   for (const key of activeKeys) {
     const ch = chains.get(key);
@@ -254,14 +338,40 @@ function networkLines(snapshot, originStop) {
       // simply does not stop at the stations in between) — never a straight
       // line across the map.
       if (inA || inB) {
-        if (adjSet.has(adjKey(a, b))) {
-          if (!drawn.has(adjKey(a, b))) { addSeg(a, b); drawn.add(adjKey(a, b)); }
+        // A train stop at a CONVENTIONAL-only station (e.g. D89 石家庄→邢台/邯郸
+        // on old 京广线) that sits next to the same high-speed corridor must
+        // not pull the old alignment onto the map: if the HS network already
+        // connects the two ends, route along HS and ignore this detour.
+        const hsOnlyA = hsStations.has(a) || !namesLikeHs(a);
+        const hsOnlyB = hsStations.has(b) || !namesLikeHs(b);
+        const useHsRoute = !adjSet.has(adjKey(a, b)) || !(hsStations.has(a) && hsStations.has(b));
+        const hsPath = (hsStations.has(a) || hsStations.has(b)) ? (bfsOn(hsAdj, a, b) || bfsOn(hsAdj, b, a)) : null;
+        if (!hsStations.has(a) && !hsStations.has(b) && !hsPath) {
+          // both ends are conventional-only stations: keep (pure old line)
+          if (adjSet.has(adjKey(a, b))) { if (!drawn.has(adjKey(a, b))) { addSeg(a, b); drawn.add(adjKey(a, b)); } }
+        } else if (hsPath && hsPath.length >= 2 && (hsStations.has(a) || hsStations.has(b))) {
+          // one end is on the HS network: follow the HS corridor, never the old line
+          for (let j = 0; j < hsPath.length - 1; j++) {
+            const pa = hsPath[j], pb = hsPath[j + 1];
+            if (!drawn.has(adjKey(pa, pb)) && (hsStations.has(pa) && hsStations.has(pb))) { addSeg(pa, pb); drawn.add(adjKey(pa, pb)); }
+          }
+        } else if (adjSet.has(adjKey(a, b))) {
+          // Adjacent on some (possibly conventional) line. If the pair is the
+          // same corridor as a high-speed station (普速 邢台 next to 邢台东),
+          // skip it — it is the old alignment, not a new connection.
+          if (namesLikeHs(a) && namesLikeHs(b) && !(hsStations.has(a) && hsStations.has(b))) {
+            // conventional-only pair duplicating an HS corridor: ignore
+          } else if (!drawn.has(adjKey(a, b))) { addSeg(a, b); drawn.add(adjKey(a, b)); }
         } else {
-          const path = bfs(a, b);
+          // The two stops are not adjacent on any curated rail line: route via the
+          // high-speed network if possible; a route found only on old
+          // conventional lines (e.g. 北京丰台→石家庄 普速 京广线) is not a
+          // corridor of the 3-hour circle and must not be drawn.
+          const path = bfsOn(hsAdj, a, b) || bfsOn(hsAdj, b, a);
           if (path && path.length >= 2) {
             for (let j = 0; j < path.length - 1; j++) {
               const pa = path[j], pb = path[j + 1];
-              if (!drawn.has(adjKey(pa, pb))) { addSeg(pa, pb); drawn.add(adjKey(pa, pb)); }
+              if (!drawn.has(adjKey(pa, pb)) && hsStations.has(pa) && hsStations.has(pb)) { addSeg(pa, pb); drawn.add(adjKey(pa, pb)); }
             }
           } else {
             // fall back: only draw if the two stations are within a short
@@ -319,10 +429,12 @@ function networkLines(snapshot, originStop) {
         const [a, b] = segments[i];
         if (dead.has(a) || dead.has(b)) segments.splice(i, 1);
       }
-      // recompute coords/names over the surviving segments
-      for (const sid of Object.keys(coords)) {
-        if (dead.has(sid) || !coords[sid]) { delete coords[sid]; delete names[sid]; delete cityOf[sid]; }
-      }
+    }
+    // label/coord dictionaries contain only stations present in the final segments
+    const alive = new Set();
+    for (const [a, b] of segments) { alive.add(a); alive.add(b); }
+    for (const sid of Object.keys(coords)) {
+      if (!alive.has(sid)) { delete coords[sid]; delete names[sid]; delete cityOf[sid]; }
     }
   }
   const result = { lines, segments, coords, names, cityOf };
