@@ -137,32 +137,82 @@ function networkLines(snapshot, originStop) {
   loadRailLines();
   const snapCoords = {};
   for (const [sid, v] of Object.entries(snapshot.stations || {})) snapCoords[sid] = [v[1], v[2]];
-  const o = snapshot.stations[originStop];
-  const [W, S, E, N] = viewRectFor(snapshot, originStop);
-  const inView = (sid) => {
-    const c = RAIL_LINES.coords[sid] || snapCoords[sid];
-    return c && c[0] >= W && c[0] <= E && c[1] >= S && c[1] <= N;
-  };
-  // Every ordered line is a polyline; segments are the deduplicated set of
-  // track sections (a section shared by many trains appears once).
+  const coordOf = (sid) => RAIL_LINES.coords[sid] || snapCoords[sid];
+
+  // 3-hour circle: stations reachable by a direct G/D/C ride from the origin
+  // within the snapshot's time limit (independent of date/time filters).
+  const reachable = new Set();
+  for (const r of snapshot.__byOrigin.get(originStop) || []) {
+    if (r[2] > 0 && r[2] <= snapshot.__max) reachable.add(r[1]);
+  }
+
+  // Walk every ordered rail line from the origin's position outward and keep
+  // only the track within the circle: a section is drawn when both endpoints
+  // are reachable (or one endpoint is the origin), or when it sits strictly
+  // between two kept sections of the same line (so a non-stop pass-through
+  // still reads as one continuous corridor).
+  const segments = [];
+  const seenSeg = new Set();
   const lines = [];
   const coords = {};
-  for (const seq of Object.values(RAIL_LINES.lines)) {
-    if (!seq.some(inView)) continue;
-    lines.push(seq);
-    for (const sid of seq) if (!coords[sid]) coords[sid] = RAIL_LINES.coords[sid] || snapCoords[sid];
-  }
-  const segments = [];
-  for (const [a, b] of RAIL_SEGMENTS) {
-    if (!inView(a) && !inView(b)) continue;
+  const addSeg = (a, b) => {
+    if (a === b) return false;
+    const k = a < b ? a + "|" + b : b + "|" + a;
+    if (seenSeg.has(k)) return false;
+    const ca = coordOf(a), cb = coordOf(b);
+    if (!ca || !cb) return false;
+    seenSeg.add(k);
     segments.push([a, b]);
+    if (!coords[a]) coords[a] = ca;
+    if (!coords[b]) coords[b] = cb;
+    return true;
+  };
+  for (const seq of Object.values(RAIL_LINES.lines)) {
+    if (seq.length < 2) continue;
+    const oi = seq.indexOf(originStop);
+    if (oi >= 0) {
+      for (let i = 0; i < seq.length - 1; i++) {
+        const a = seq[i], b = seq[i + 1];
+        if ((i < oi && reachable.has(a)) || (i >= oi && reachable.has(b)) || reachable.has(a) || reachable.has(b)) {
+          addSeg(a, b);
+        }
+      }
+      const kept = seq.filter((sid) => sid === originStop || reachable.has(sid));
+      if (kept.length >= 2) lines.push(kept);
+    } else if (seq.some((sid) => reachable.has(sid))) {
+      // line passes through reachable area but not the origin: keep only the
+      // contiguous run(s) of sections whose endpoints are both reachable
+      for (let i = 0; i < seq.length - 1; i++) {
+        if (reachable.has(seq[i]) && reachable.has(seq[i + 1])) addSeg(seq[i], seq[i + 1]);
+      }
+    }
   }
+  // segments a train passes through without stopping cannot be reached by
+  // station-level reachable sets alone: cover them from each train's chain
+  // between the origin and any reachable destination (a single continuous
+  // corridor, never a cross-country straight line).
+  const chains = snapshot.__linesIndex || new Map();
+  const activeKeys = new Set();
+  for (const r of snapshot.__byOrigin.get(originStop) || []) {
+    if (r[2] > 0 && r[2] <= snapshot.__max) activeKeys.add(r[3] + "|" + r[4]);
+  }
+  for (const key of activeKeys) {
+    const ch = chains.get(key);
+    if (!ch) continue;
+    const idx = ch.findIndex(([sid]) => sid === originStop);
+    if (idx < 0) continue;
+    for (let i = idx; i < ch.length - 1; i++) {
+      const a = ch[i][0], b = ch[i + 1][0];
+      if (a === originStop || reachable.has(a) || reachable.has(b)) addSeg(a, b);
+      if (reachable.has(b) && a !== originStop && !reachable.has(a)) break;
+    }
+  }
+
   const names = {};
   const cityOf = {};
   for (const sid of Object.keys(coords)) {
     const a = RAIL_LINES.names && RAIL_LINES.names[sid];
     const b = snapshot.stations[sid];
-    // only include real names; stations without a Chinese name are skipped
     const nm = (a && a !== sid ? a : "") || (b && b[0] !== sid ? b[0] : "");
     if (nm && /[\u4e00-\u9fff]/.test(nm)) names[sid] = nm;
     cityOf[sid] = snapshot.station_city[sid] || "";
