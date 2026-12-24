@@ -35,7 +35,7 @@ function loadRailLines() {
   const st = d.stations || {};
   const coords = d.coords || {};
   for (const [sid, stn] of Object.entries(st)) coords[sid] = [stn[1], stn[2]];
-  RAIL_LINES = { lines: d.lines || {}, coords };
+  RAIL_LINES = { lines: d.lines || {}, coords, names: d.names || {} };
   RAIL_SEGMENTS = d.segments || [];
 }
 
@@ -183,10 +183,13 @@ function networkLines(snapshot, originStop) {
   // High-speed line station index (plus conventional-only stations that are
   // themselves reachable, e.g. 普速 邢台 if some D train stops there).
   const isHS = /高速线|客专|城际|高铁|客运专线/;
+  // named intercity/high-speed corridors whose upstream name has no 高速线/客专
+  // keyword (e.g. 广九线 carries D/C trains between 广州/广州东/新塘/东莞)
+  const isHSNamed = new Set(["广九线", "广湛高速线", "广清城际线", "穗深城际线", "新塘联络线", "花广联络线"]);
   if (!RAIL_LINES.hsStations) {
     const hs = new Set();
     for (const [name, seq] of Object.entries(RAIL_LINES.lines)) {
-      if (isHS.test(name)) seq.forEach((sid) => hs.add(sid));
+      if (isHS.test(name) || isHSNamed.has(name)) seq.forEach((sid) => hs.add(sid));
     }
     RAIL_LINES.hsStations = hs;
   }
@@ -199,7 +202,7 @@ function networkLines(snapshot, originStop) {
   // Adjacency of real consecutive stops on high-speed lines only.
   const hsAdj = new Map();
   for (const [name, seq] of Object.entries(RAIL_LINES.lines)) {
-    if (!isHS.test(name)) continue;
+    if (!isHS.test(name) && !isHSNamed.has(name)) continue;
     for (let i = 0; i < seq.length - 1; i++) {
       const a = seq[i], b = seq[i + 1];
       if (!hsAdj.has(a)) hsAdj.set(a, []);
@@ -244,7 +247,7 @@ function networkLines(snapshot, originStop) {
     return true;
   };
   for (const [name, seq] of Object.entries(RAIL_LINES.lines)) {
-    if (!isHS.test(name)) continue;
+    if (!isHS.test(name) && !isHSNamed.has(name)) continue;
     for (let i = 0; i < seq.length - 1; i++) {
       const a = seq[i], b = seq[i + 1];
       if (allowed.has(a) && allowed.has(b)) addSeg(a, b);
@@ -328,11 +331,25 @@ function networkLines(snapshot, originStop) {
   }
   for (const sid of Object.keys(coords)) if (!alive.has(sid)) delete coords[sid];
   const lines = [];
-  // one polyline per HS line cropped to its kept sections
+  // one polyline per HS line cropped to its kept sections: split a line into
+  // runs of consecutive stations whose connecting section was actually drawn,
+  // so no straight jump is ever produced between two non-adjacent survivors
+  const segKey = (a, b) => (a < b ? a + "|" + b : b + "|" + a);
+  const drawnSegs = new Set(segments.map(([a, b]) => segKey(a, b)));
   for (const [name, seq] of Object.entries(RAIL_LINES.lines)) {
-    if (!isHS.test(name)) continue;
-    const kept = seq.filter((sid) => alive.has(sid));
-    if (kept.length >= 2) lines.push(kept);
+    if (!isHS.test(name) && !isHSNamed.has(name)) continue;
+    let run = [];
+    for (let i = 0; i < seq.length; i++) {
+      const sid = seq[i];
+      const prev = seq[i - 1];
+      if (run.length && prev && drawnSegs.has(segKey(prev, sid))) {
+        run.push(sid);
+      } else {
+        if (run.length >= 2) lines.push(run);
+        run = alive.has(sid) ? [sid] : [];
+      }
+    }
+    if (run.length >= 2) lines.push(run);
   }
   const result = { lines, segments, coords, names, cityOf };
   lineCache.set(cacheKey, result);

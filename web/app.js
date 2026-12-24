@@ -638,7 +638,7 @@ function openDestination(id) {
     '<h2 id="city-title">' + state.origin.name + " → " + cityName + "</h2>" +
     '<div class="route-summary"><b>最快 ' + fmtDuration(fastest) + "</b><span>" + detailLabel + "</span></div>" +
     (list.length > 1 ? '<label class="station-select">到达站<select id="city-station">' + list.map((s) => '<option value="' + s.id + '">' + s.name + " · " + fmtDuration(s.fastest) + "</option>").join("") + "</select></label>" : "") +
-    '<p id="station-summary"></p><div class="train-list" tabindex="0" aria-label="直达车次"><table><thead><tr><th scope="col">车次</th><th scope="col">' + (state.origin.stationName || "出发") + '发</th><th scope="col">到站</th><th scope="col">车程</th>' + (state.date < 0 ? '<th scope="col">开行日</th>' : "") + '</tr></thead><tbody id="trip-rows"></tbody></table></div>' +
+    '<p id="station-summary"></p><div class="train-list" tabindex="0" aria-label="直达车次"><table><thead><tr><th scope="col">车次</th><th scope="col">' + (state.origin.stationName || "出发") + '发</th><th scope="col">到站</th><th scope="col">车程</th>' + (state.date < 0 ? '<th scope="col">运行日</th>' : "") + '</tr></thead><tbody id="trip-rows"></tbody></table></div>' +
     '<p>' + (state.date < 0 ? "选择日期可查看当天车次。" : "乘车日期 " + state.dates[state.date] + "。") + " 以上为直达车次与车次时间。</p>";
   const target = list.length ? list : [pos.station];
   const select = $("city-station");
