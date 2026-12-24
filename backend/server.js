@@ -250,38 +250,65 @@ function networkLines(snapshot, originStop) {
       if (allowed.has(a) && allowed.has(b)) addSeg(a, b);
     }
   }
-  // A reachable station that is not adjacent to another allowed station on
-  // any HS line (a "leap" train or a through-running train that skips the
-  // intermediate stops): connect it along the HS line through the stations
-  // that the line itself passes, so the corridor stays continuous and true
-  // to the real station order.
-  const drawn = new Set(segments.map(([a, b]) => (a < b ? a + "|" + b : b + "|" + a)));
-  for (const sid of allowed) {
-    if (sid === originStop) continue;
-    const nb = (hsAdj.get(sid) || []).filter((x) => allowed.has(x));
-    if (nb.length) continue;
-    // nearest allowed station on the HS network
-    let best = null, bestPath = null;
-    const seen = new Set([sid]);
-    const q = [[sid]];
-    while (q.length) {
-      const path = q.shift();
-      const cur = path[path.length - 1];
-      if (path.length > 1 && allowed.has(cur)) { best = cur; bestPath = path; break; }
-      for (const n of hsAdj.get(cur) || []) {
-        if (seen.has(n)) continue;
-        seen.add(n);
-        q.push(path.concat(n));
+  // Connect reachable stations that are not adjacent on the high-speed line
+  // (a leap train, or stations in between that are outside the circle, e.g.
+  // 济南东→(章丘北→邹平)→淄博北): walk the real HS-line station order from
+  // one allowed station to the next allowed station along the line and add
+  // every section in between. Never a straight line across the map.
+  const aliveSet = () => { const s2 = new Set(); for (const [a, b] of segments) { s2.add(a); s2.add(b); } return s2; };
+  for (let pass = 0; pass < 3; pass++) {
+    const covered = aliveSet();
+    const adjCovered = new Map();
+    for (const [a, b] of segments) {
+      if (!adjCovered.has(a)) adjCovered.set(a, new Set());
+      if (!adjCovered.has(b)) adjCovered.set(b, new Set());
+      adjCovered.get(a).add(b); adjCovered.get(b).add(a);
+    }
+    // A reachable station needs a fill when some other reachable station is
+    // NOT reachable from it on the drawn network — e.g. 济南东 connects only
+    // to 齐河, its 济青高速线 neighbours (章丘北→邹平) are outside the circle,
+    // so 淄博北/青州市北 are unreachable from it. For every allowed station,
+    // find the nearest allowed station along the HS network that is not yet
+    // connected to it, and add the real sections in between.
+    const reachFrom = (start) => {
+      const seen = new Set([start]);
+      const q = [start];
+      while (q.length) {
+        const cur = q.shift();
+        for (const n of adjCovered.get(cur) || []) {
+          if (seen.has(n)) continue;
+          seen.add(n);
+          q.push(n);
+        }
+      }
+      return seen;
+    };
+    let added = 0;
+    for (const sid of allowed) {
+      if (sid === originStop) continue;
+      const reachSet = reachFrom(sid);
+      // nearest allowed station that is NOT in the same drawn component
+      let bestPath = null;
+      const seen = new Set([sid]);
+      const q = [[sid]];
+      while (q.length) {
+        const path = q.shift();
+        const cur = path[path.length - 1];
+        if (path.length > 1 && (allowed.has(cur) || cur === originStop) && !reachSet.has(cur)) { bestPath = path; break; }
+        for (const n of hsAdj.get(cur) || []) {
+          if (seen.has(n)) continue;
+          seen.add(n);
+          q.push(path.concat(n));
+        }
+      }
+      if (!bestPath) continue;
+      // only add the sections that lead into the other allowed station; do not
+      // re-add already drawn sections
+      for (let i = 0; i < bestPath.length - 1; i++) {
+        if (addSeg(bestPath[i], bestPath[i + 1])) added++;
       }
     }
-    if (!bestPath) continue;
-    // add every section along the path
-    for (let i = 0; i < bestPath.length - 1; i++) {
-      const a = bestPath[i], b = bestPath[i + 1];
-      // keep only the portion inside the circle: stop at the first allowed
-      if (i > 0 && allowed.has(a) && allowed.has(bestPath[i - 1])) break;
-      if (allowed.has(b) || allowed.has(a)) addSeg(a, b);
-    }
+    if (!added) break;
   }
   // drop any section that ends at a station without a Chinese name (codes)
   for (let i = segments.length - 1; i >= 0; i--) {
