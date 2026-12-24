@@ -139,22 +139,21 @@ function networkLines(snapshot, originStop) {
   for (const [sid, v] of Object.entries(snapshot.stations || {})) snapCoords[sid] = [v[1], v[2]];
   const coordOf = (sid) => RAIL_LINES.coords[sid] || snapCoords[sid];
 
-  // 3-hour circle: stations reachable by a direct G/D/C ride from the origin
+  // 3-hour circle = stations reachable by a direct G/D/C ride from the origin
   // within the snapshot's time limit (independent of date/time filters).
-  const reachable = new Set();
+  const reachable = new Set([originStop]);
   for (const r of snapshot.__byOrigin.get(originStop) || []) {
     if (r[2] > 0 && r[2] <= snapshot.__max) reachable.add(r[1]);
   }
 
-  // Walk every ordered rail line from the origin's position outward and keep
-  // only the track within the circle: a section is drawn when both endpoints
-  // are reachable (or one endpoint is the origin), or when it sits strictly
-  // between two kept sections of the same line (so a non-stop pass-through
-  // still reads as one continuous corridor).
+  // A track section is part of the corridor when it lies on one of the
+  // curated rail lines (real station order), at least one endpoint is inside
+  // the circle, and the section is not "leaping" over a reachable station that
+  // the line itself passes through (no cross-station straight lines).
   const segments = [];
   const seenSeg = new Set();
-  const lines = [];
   const coords = {};
+  const inCircle = (sid) => reachable.has(sid);
   const addSeg = (a, b) => {
     if (a === b) return false;
     const k = a < b ? a + "|" + b : b + "|" + a;
@@ -167,35 +166,65 @@ function networkLines(snapshot, originStop) {
     if (!coords[b]) coords[b] = cb;
     return true;
   };
+  const lines = [];
   for (const seq of Object.values(RAIL_LINES.lines)) {
     if (seq.length < 2) continue;
-    const oi = seq.indexOf(originStop);
-    if (oi >= 0) {
-      for (let i = 0; i < seq.length - 1; i++) {
-        const a = seq[i], b = seq[i + 1];
-        if ((i < oi && reachable.has(a)) || (i >= oi && reachable.has(b)) || reachable.has(a) || reachable.has(b)) {
-          addSeg(a, b);
-        }
-      }
-      const kept = seq.filter((sid) => sid === originStop || reachable.has(sid));
-      if (kept.length >= 2) lines.push(kept);
-    } else if (seq.some((sid) => reachable.has(sid))) {
-      // line passes through reachable area but not the origin: keep only the
-      // contiguous run(s) of sections whose endpoints are both reachable
-      for (let i = 0; i < seq.length - 1; i++) {
-        if (reachable.has(seq[i]) && reachable.has(seq[i + 1])) addSeg(seq[i], seq[i + 1]);
+    const kept = [];
+    for (let i = 0; i < seq.length - 1; i++) {
+      const a = seq[i], b = seq[i + 1];
+      if (inCircle(a) || inCircle(b)) {
+        addSeg(a, b);
+        if (!kept.includes(a)) kept.push(a);
+        if (!kept.includes(b)) kept.push(b);
       }
     }
+    if (kept.length >= 2) lines.push(kept);
   }
-  // segments a train passes through without stopping cannot be reached by
-  // station-level reachable sets alone: cover them from each train's chain
-  // between the origin and any reachable destination (a single continuous
-  // corridor, never a cross-country straight line).
+  // Some trains serve a station that is not listed on the curated line
+  // (e.g. through-running on a different corridor). Add exactly the
+  // consecutive stop pairs of the trains that actually connect origin ->
+  // reachable station, so a corridor can be followed end to end without ever
+  // drawing a straight line between two non-adjacent stops.
   const chains = snapshot.__linesIndex || new Map();
   const activeKeys = new Set();
   for (const r of snapshot.__byOrigin.get(originStop) || []) {
     if (r[2] > 0 && r[2] <= snapshot.__max) activeKeys.add(r[3] + "|" + r[4]);
   }
+  // Build an adjacency of real consecutive stops per line from the curated
+  // station order (what stations actually sit next to each other).
+  const adj = new Map();
+  const adjKey = (a, b) => (a < b ? a + "|" + b : b + "|" + a);
+  const adjSet = new Set();
+  for (const seq of Object.values(RAIL_LINES.lines)) {
+    for (let i = 0; i < seq.length - 1; i++) {
+      const k = adjKey(seq[i], seq[i + 1]);
+      if (adjSet.has(k)) continue;
+      adjSet.add(k);
+      if (!adj.has(seq[i])) adj.set(seq[i], []);
+      if (!adj.has(seq[i + 1])) adj.set(seq[i + 1], []);
+      adj.get(seq[i]).push(seq[i + 1]);
+      adj.get(seq[i + 1]).push(seq[i]);
+    }
+  }
+  // shortest path on the curated line graph (BFS)
+  const bfs = (from, to) => {
+    const prev = new Map([[from, null]]);
+    const q = [from];
+    while (q.length) {
+      const cur = q.shift();
+      if (cur === to) break;
+      for (const n of adj.get(cur) || []) {
+        if (prev.has(n)) continue;
+        prev.set(n, cur);
+        q.push(n);
+      }
+    }
+    if (!prev.has(to)) return null;
+    const path = [];
+    for (let cur = to; cur !== null; cur = prev.get(cur)) path.push(cur);
+    return path.reverse();
+  };
+  const drawn = new Set(segments.map(([a, b]) => adjKey(a, b)));
   for (const key of activeKeys) {
     const ch = chains.get(key);
     if (!ch) continue;
@@ -203,8 +232,34 @@ function networkLines(snapshot, originStop) {
     if (idx < 0) continue;
     for (let i = idx; i < ch.length - 1; i++) {
       const a = ch[i][0], b = ch[i + 1][0];
-      if (a === originStop || reachable.has(a) || reachable.has(b)) addSeg(a, b);
-      if (reachable.has(b) && a !== originStop && !reachable.has(a)) break;
+      const inA = inCircle(a), inB = inCircle(b);
+      // A consecutive stop pair of a train: use the real curated-line route
+      // between the two stations when they are not adjacent on it (the train
+      // simply does not stop at the stations in between) — never a straight
+      // line across the map.
+      if (inA || inB) {
+        if (adjSet.has(adjKey(a, b))) {
+          if (!drawn.has(adjKey(a, b))) { addSeg(a, b); drawn.add(adjKey(a, b)); }
+        } else {
+          const path = bfs(a, b);
+          if (path && path.length >= 2) {
+            for (let j = 0; j < path.length - 1; j++) {
+              const pa = path[j], pb = path[j + 1];
+              if (!drawn.has(adjKey(pa, pb))) { addSeg(pa, pb); drawn.add(adjKey(pa, pb)); }
+            }
+          } else {
+            // fall back: only draw if the two stations are within a short
+            // distance (unknown section, e.g. brand-new station)
+            const ca = coordOf(a), cb = coordOf(b);
+            if (ca && cb) {
+              const dx = (ca[0] - cb[0]) * Math.cos(((ca[1] + cb[1]) / 2) * Math.PI / 180);
+              const dy = ca[1] - cb[1];
+              if (Math.sqrt(dx * dx + dy * dy) * 111 < 60) { addSeg(a, b); drawn.add(adjKey(a, b)); }
+            }
+          }
+        }
+      }
+      if (inB && !inA) break;
     }
   }
 
