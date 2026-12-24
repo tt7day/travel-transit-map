@@ -166,19 +166,35 @@ function networkLines(snapshot, originStop) {
     if (!coords[b]) coords[b] = cb;
     return true;
   };
+  // High-speed corridors carry the 3-hour story; conventional lines are shown
+  // only when they add a connection the high-speed network does not already
+  // make (conventional-only stations, e.g. 普速 邢台/邯郸 next to 邢台东/邯郸东
+  // are the old alignment of the same corridor and were showing as a second
+  // line). Build the high-speed sub-graph first, then add a conventional
+  // section only if both its endpoints are outside the high-speed network.
+  if (!RAIL_LINES.hsStations) {
+    const hs = new Set();
+    for (const [name, seq] of Object.entries(RAIL_LINES.lines)) {
+      if (/高速线|客专|城际|高铁|客运专线/.test(name)) seq.forEach((sid) => hs.add(sid));
+    }
+    RAIL_LINES.hsStations = hs;
+  }
+  const isHS = /高速线|客专|城际|高铁|客运专线/;
   const lines = [];
-  for (const seq of Object.values(RAIL_LINES.lines)) {
-    if (seq.length < 2) continue;
+  const addLine = (seq) => {
+    if (!(seq.length >= 2)) return;
     const kept = [];
     for (let i = 0; i < seq.length - 1; i++) {
       const a = seq[i], b = seq[i + 1];
-      if (inCircle(a) || inCircle(b)) {
-        addSeg(a, b);
-        if (!kept.includes(a)) kept.push(a);
-        if (!kept.includes(b)) kept.push(b);
-      }
+      if (!(inCircle(a) || inCircle(b))) continue;
+      if (addSeg(a, b)) { if (!kept.includes(a)) kept.push(a); if (!kept.includes(b)) kept.push(b); }
     }
     if (kept.length >= 2) lines.push(kept);
+  };
+  for (const [name, seq] of Object.entries(RAIL_LINES.lines)) if (isHS.test(name)) addLine(seq);
+  for (const [name, seq] of Object.entries(RAIL_LINES.lines)) {
+    if (isHS.test(name)) continue;
+    addLine(seq);
   }
   // Some trains serve a station that is not listed on the curated line
   // (e.g. through-running on a different corridor). Add exactly the
@@ -195,7 +211,7 @@ function networkLines(snapshot, originStop) {
   const adj = new Map();
   const adjKey = (a, b) => (a < b ? a + "|" + b : b + "|" + a);
   const adjSet = new Set();
-  for (const seq of Object.values(RAIL_LINES.lines)) {
+  for (const [name, seq] of Object.entries(RAIL_LINES.lines)) {
     for (let i = 0; i < seq.length - 1; i++) {
       const k = adjKey(seq[i], seq[i + 1]);
       if (adjSet.has(k)) continue;
@@ -271,6 +287,43 @@ function networkLines(snapshot, originStop) {
     const nm = (a && a !== sid ? a : "") || (b && b[0] !== sid ? b[0] : "");
     if (nm && /[\u4e00-\u9fff]/.test(nm)) names[sid] = nm;
     cityOf[sid] = snapshot.station_city[sid] || "";
+  }
+  // Prune dangling fragments: a station that is not reachable in the 3-hour
+  // circle should not show up as a leaf hanging off the corridor (e.g. the
+  // old 京广线 邢台/邯郸 remnants). Keep only sections on a path that contains
+  // at least one circle station or the origin.
+  {
+    const g = new Map();
+    const gk = (a, b) => (a < b ? a + "|" + b : b + "|" + a);
+    for (const [a, b] of segments) {
+      if (!g.has(a)) g.set(a, []);
+      if (!g.has(b)) g.set(b, []);
+      g.get(a).push(b); g.get(b).push(a);
+    }
+    // leaf-stripping: repeatedly remove endpoints (degree 1) that are not in
+    // the circle; keep everything that remains.
+    let changed = true;
+    const dead = new Set();
+    while (changed) {
+      changed = false;
+      for (const [node, nb] of g) {
+        if (dead.has(node)) continue;
+        const live = nb.filter((x) => !dead.has(x));
+        if (live.length <= 1 && !inCircle(node)) {
+          dead.add(node); changed = true;
+        }
+      }
+    }
+    if (dead.size) {
+      for (let i = segments.length - 1; i >= 0; i--) {
+        const [a, b] = segments[i];
+        if (dead.has(a) || dead.has(b)) segments.splice(i, 1);
+      }
+      // recompute coords/names over the surviving segments
+      for (const sid of Object.keys(coords)) {
+        if (dead.has(sid) || !coords[sid]) { delete coords[sid]; delete names[sid]; delete cityOf[sid]; }
+      }
+    }
   }
   const result = { lines, segments, coords, names, cityOf };
   lineCache.set(cacheKey, result);
