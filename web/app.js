@@ -27,6 +27,8 @@ const state = {
   data: null, // latest /api/origin response
   query: "", limit: "180", date: -1, kind: false, sort: "fast", view: "station",
   mapStations: [], mapCities: [], mapReference: [],
+  terrain: null,        // terrain raster (dark teal topographic base)
+  terrainReady: false,
 };
 
 /* ---------------- API ---------------- */
@@ -51,11 +53,33 @@ const canvas = $("map");
 const ctx = canvas.getContext("2d");
 const camera = { zoom: 1, x: 0, y: 0, width: 0, height: 0, fitted: false, w: 0, s: 0, e: 0, n: 0 };
 const CHINA = { w: 73, s: 18, e: 135, n: 53.6 };
-const stationLayerZoom = 1.25;
+const stationLayerZoom = 1.6;
 const hovered = { item: null };
 
 function viewBounds() {
+  // national overview for every origin; the Shijiazhuang view uses the terrain
+  // raster's own bounds so the imagery lines up exactly with the projection.
   return state.origin.city === "130100" ? [103, 28, 128, 44] : [CHINA.w, CHINA.s, CHINA.e, CHINA.n];
+}
+/* draw the terrain raster stretched to the current projection bounds */
+function drawTerrainBase(width, height) {
+  const t = state.terrain;
+  if (!t || !t.complete || !t.naturalWidth) return false;
+  const [w, s, e, n] = viewBounds();
+  const p0 = project([w, n]);       // top-left (lon w, lat n)
+  const p1 = project([e, s]);       // bottom-right (lon e, lat s)
+  ctx.save();
+  ctx.globalAlpha = 1;
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(t, p0[0], p0[1], p1[0] - p0[0], p1[1] - p0[1]);
+  ctx.restore();
+  return true;
+}
+function loadTerrain() {
+  const img = new Image();
+  img.onload = () => { state.terrainReady = true; if (state.data) drawMap(); };
+  img.src = "/basemap.jpg";
+  state.terrain = img;
 }
 function fitScale() {
   const [w, s, e, n] = viewBounds();
@@ -93,23 +117,34 @@ function drawMap() {
   mapStage.classList.toggle("is-zoomed", camera.zoom > 1);
   ctx.fillStyle = "#0c2426";
   ctx.fillRect(0, 0, width, height);
-  const shade = ctx.createLinearGradient(0, 0, width, height);
-  shade.addColorStop(0, "rgba(30,62,56,.55)");
-  shade.addColorStop(.55, "rgba(14,40,38,.15)");
-  shade.addColorStop(1, "rgba(8,28,26,.5)");
-  ctx.fillStyle = shade;
-  ctx.fillRect(0, 0, width, height);
-  // graticule
-  ctx.strokeStyle = "rgba(177,232,210,.07)";
-  ctx.lineWidth = 0.6;
+  const hasTerrain = drawTerrainBase(width, height);
+  if (!hasTerrain) {
+    const shade = ctx.createLinearGradient(0, 0, width, height);
+    shade.addColorStop(0, "rgba(30,62,56,.55)");
+    shade.addColorStop(.55, "rgba(14,40,38,.15)");
+    shade.addColorStop(1, "rgba(8,28,26,.5)");
+    ctx.fillStyle = shade;
+    ctx.fillRect(0, 0, width, height);
+  } else {
+    // subtle vignette to keep the terrain moody under the railway layer
+    const shade = ctx.createLinearGradient(0, 0, width, height);
+    shade.addColorStop(0, "rgba(6,22,20,.18)");
+    shade.addColorStop(.55, "rgba(6,22,20,.02)");
+    shade.addColorStop(1, "rgba(4,18,16,.30)");
+    ctx.fillStyle = shade;
+    ctx.fillRect(0, 0, width, height);
+  }
+  // graticule (pressed down: thin + faint)
+  ctx.strokeStyle = "rgba(177,232,210,.055)";
+  ctx.lineWidth = 0.55;
   const [w, s, e, n] = viewBounds();
   const step = camera.zoom < 2 ? 5 : 1;
   for (let lon = Math.ceil(w / step) * step; lon <= e; lon += step) drawLine([[lon, s], [lon, n]]);
   for (let lat = Math.ceil(s / step) * step; lat <= n; lat += step) drawLine([[w, lat], [e, lat]]);
   // province outlines (simplified rings from DataV GeoAtlas)
   if (state.borders && state.borders.length) {
-    ctx.strokeStyle = "rgba(204,239,215,.30)";
-    ctx.lineWidth = 0.9;
+    ctx.strokeStyle = "rgba(204,239,215,.17)";
+    ctx.lineWidth = 0.8;
     ctx.lineJoin = "round";
     for (const ring of state.borders) {
       ctx.beginPath();
@@ -147,24 +182,76 @@ function railSegments() {
   return out;
 }
 
+/* Draw the fixed railway base as channels: consecutive sections that meet at a
+ * station are merged into one continuous path, so a corridor reads as a single
+ * light-cyan line with a dark outline and rounded joins. A section shared by
+ * two trains is drawn exactly once (segments are already deduplicated). */
+function railChannels() {
+  const res = state.data;
+  if (!res || !res.segments) return [];
+  const coords = state.stationCoords || {};
+  const adj = new Map();
+  for (const [a, b] of res.segments) {
+    if (!coords[a] || !coords[b]) continue;
+    if (!adj.has(a)) adj.set(a, []);
+    if (!adj.has(b)) adj.set(b, []);
+    adj.get(a).push(b); adj.get(b).push(a);
+  }
+  const used = new Set();
+  const key = (a, b) => (a < b ? a + "|" + b : b + "|" + a);
+  const channels = [];
+  // walk each unused edge; extend at both ends while there is a unique
+  // continuation (degree-2 station), producing one path per corridor to a junction
+  for (const [a, b] of res.segments) {
+    if (!coords[a] || !coords[b]) continue;
+    if (used.has(key(a, b))) continue;
+    const path = [a, b];
+    used.add(key(a, b));
+    // extend forward from b
+    let cur = b;
+    while (true) {
+      const nb = (adj.get(cur) || []).filter((x) => !used.has(key(cur, x)));
+      if (nb.length !== 1) break;
+      const nx = nb[0];
+      // stop extending at an origin/junction? keep going through degree-2 nodes
+      used.add(key(cur, nx));
+      path.push(nx);
+      cur = nx;
+    }
+    // extend backward from a
+    cur = a;
+    while (true) {
+      const nb = (adj.get(cur) || []).filter((x) => !used.has(key(cur, x)));
+      if (nb.length !== 1) break;
+      const nx = nb[0];
+      used.add(key(cur, nx));
+      path.unshift(nx);
+      cur = nx;
+    }
+    channels.push(path);
+  }
+  return channels.map((p) => p.map((sid) => project(coords[sid])));
+}
+
 function drawRailLines(width, height) {
-  const segs = railSegments();
-  if (!segs.length) return;
+  const paths = railChannels();
+  if (!paths.length) return;
   ctx.save();
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
-  const path = () => {
-    ctx.beginPath();
-    for (const [[x1, y1], [x2, y2]] of segs) { ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); }
+  const strokeAll = (color, lineWidth) => {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lineWidth;
+    for (const pts of paths) {
+      if (pts.length < 2) continue;
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0], pts[0][1]);
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+      ctx.stroke();
+    }
   };
-  path();
-  ctx.strokeStyle = "rgba(5,29,28,.85)";
-  ctx.lineWidth = 3.2;
-  ctx.stroke();
-  path();
-  ctx.strokeStyle = "#a4e8d5";
-  ctx.lineWidth = 1.4;
-  ctx.stroke();
+  strokeAll("rgba(4,24,22,.92)", 4.6);
+  strokeAll("#a4e8d5", 2.1);
   ctx.restore();
 }
 
@@ -179,9 +266,12 @@ function drawNetworkStations(width, height) {
   const dest = new Set((res.stations || []).map((s) => s.id));
   const origin = state.origin.station;
   // skip stations that already carry an HTML destination caption (they show the
-  // name + fastest minutes; a duplicate canvas name would just be noise)
+  // name + fastest minutes; a duplicate canvas name would just be noise),
+  // and skip everything at overview zoom — the base network only shows station
+  // names from the station layer (after one click on 「+」).
   const captionIds = new Set();
   if (state.captionedIds) for (const id of state.captionedIds) captionIds.add(id);
+  if (camera.zoom < stationLayerZoom) return;
   const tiers = [];
   for (const sid of Object.keys(coords)) {
     if (sid === origin || captionIds.has(sid)) continue;
@@ -191,18 +281,16 @@ function drawNetworkStations(width, height) {
     // 城市按一个点算：被归并到代表站的站点（淄博北/天津西…）不再单独显示站名
     if (res.collapsed && res.collapsed[sid]) continue;
     if (res.hidden && res.hidden.includes(sid)) continue;
-    // 同城同名的站名只显示代表站（淄博 而非 淄博北/青州市北/青州市…）
-    if (sameNameStation(nm) && !isRepName(nm)) continue;
+
     tiers.push({ sid, name: nm, coords: coords[sid], major: dest.has(sid) });
   }
   tiers.sort((a, b) => (a.major === b.major ? a.name.length - b.name.length : a.major ? -1 : 1));
-  // progressive reveal: 城市层 show only major destination stations, 车站层 half, 继续放大 all
-  const limit = camera.zoom >= 3 ? tiers.length : camera.zoom >= stationLayerZoom ? Math.min(tiers.length, 80) : Math.min(tiers.length, 26);
+  // progressive reveal: 城市层 show only major destination stations, 车站层 more, 继续放大 all
+  const limit = camera.zoom >= 3 ? tiers.length : tiers.length;
   const placed = [];
   const segs = railSegments();
   state.stationLabelBoxes = [];
   ctx.save();
-  ctx.font = "600 10px sans-serif";
   ctx.textBaseline = "middle";
   ctx.textAlign = "left";
   let count = 0;
@@ -210,9 +298,9 @@ function drawNetworkStations(width, height) {
     if (count >= limit) break;
     const [x, y] = project(t.coords);
     if (x < 14 || x > width - 14 || y < 14 || y > height - 14) continue;
-    if (count >= limit) break;
-    const tw = measureName(t.sid, t.name).width;
-    const box = placeLabel(x, y, tw, 11, placed, segs);
+    const labelH = 13;
+    const tw = Math.max(20, measureName(t.sid, t.name).width + 8);
+    const box = placeLabel(x, y, tw, labelH, placed, segs);
     if (!box) continue;
     placed.push(box);
     state.stationLabelBoxes.push(box);
@@ -221,15 +309,53 @@ function drawNetworkStations(width, height) {
     const cx = box[0] + w / 2, cy = box[1] + h / 2;
     const moved = Math.abs(cx - x) > 12 || Math.abs(cy - y) > 12;
     if (moved) {
-      // thin, pale grey leader from the dot to the label edge (closest point)
+      // thin, pale leader from the dot to the label edge (closest point)
       const px = Math.max(box[0] + 2, Math.min(x, box[2] - 2));
       const py = Math.max(box[1] + 2, Math.min(y, box[3] - 2));
-      ctx.strokeStyle = "rgba(210,222,216,.55)";
+      ctx.strokeStyle = "rgba(210,222,216,.5)";
       ctx.lineWidth = 0.6;
       ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(px, py); ctx.stroke();
     }
-    ctx.fillStyle = "rgba(212,231,219,.86)";
-    ctx.fillText(t.name, box[0] + 1, box[1] + h / 2 - 0.5);
+    // dark label chip (like the reference: deep teal pill with light text)
+    const rx = box[0] + 1, ry = box[1] + 1, rw = Math.max(10, w - 2), rh = h - 2;
+    const r = 3.2;
+    ctx.beginPath();
+    ctx.moveTo(rx + r, ry);
+    ctx.arcTo(rx + rw, ry, rx + rw, ry + rh, r);
+    ctx.arcTo(rx + rw, ry + rh, rx, ry + rh, r);
+    ctx.arcTo(rx, ry + rh, rx, ry, r);
+    ctx.arcTo(rx, ry, rx + rw, ry, r);
+    ctx.closePath();
+    ctx.fillStyle = "rgba(7,26,25,.88)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(164,232,213,.22)";
+    ctx.lineWidth = 0.6;
+    ctx.stroke();
+    // station dot
+    const tx = x, ty = y;
+    ctx.beginPath(); ctx.arc(tx, ty, 2.4, 0, Math.PI * 2);
+    ctx.fillStyle = "#a4e8d5"; ctx.fill();
+    ctx.strokeStyle = "rgba(4,24,22,.85)"; ctx.lineWidth = 0.8; ctx.stroke();
+    // name text
+    ctx.font = "600 9px sans-serif";
+    ctx.fillStyle = "rgba(226,243,233,.92)";
+    ctx.fillText(t.name, rx + 4, ry + rh / 2 + 0.3);
+  }
+  // dots for named stations without a label chip (collapsed / hidden stations)
+  ctx.save();
+  const labelled = new Set();
+  for (const t of tiers) labelled.add(t.sid);
+  for (const sid of Object.keys(coords)) {
+    if (sid === origin || captionIds.has(sid)) continue;
+    if (labelled.has(sid)) continue;
+    const nm = names[sid] ? names[sid][0] : "";
+    if (!nm || !/[\u4e00-\u9fff]/.test(nm)) continue;
+    const [x, y] = project(coords[sid]);
+    if (x < 8 || x > width - 8 || y < 8 || y > height - 8) continue;
+    ctx.beginPath(); ctx.arc(x, y, 1.6, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(164,232,213,.75)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(4,24,22,.8)"; ctx.lineWidth = 0.7; ctx.stroke();
   }
   ctx.restore();
 }
@@ -287,14 +413,16 @@ function visibleReferenceCities() {
 
 function drawReferenceCities() {
   ctx.save();
-  ctx.globalAlpha = 0.42;
+  ctx.globalAlpha = 0.5;
   ctx.fillStyle = "#c1cfca";
-  ctx.font = camera.width < 480 ? "500 6px sans-serif" : "500 7px sans-serif";
+  // 参考城市字号为原来的一半，名称紧贴地理坐标，位于铁路和站点之下
+  ctx.font = camera.width < 480 ? "500 3px sans-serif" : "500 3.5px sans-serif";
   ctx.textBaseline = "middle";
+  ctx.textAlign = "left";
   for (const { name, coords: [lon, lat] } of visibleReferenceCities()) {
     const [x, y] = project([lon, lat]);
-    ctx.beginPath(); ctx.arc(x, y, 2.6, 0, Math.PI * 2); ctx.fill();
-    ctx.fillText(name, x + 4.5, y);
+    ctx.beginPath(); ctx.arc(x, y, 1.6, 0, Math.PI * 2); ctx.fill();
+    ctx.fillText(name, x + 2.4, y);
   }
   ctx.restore();
 }
@@ -302,16 +430,15 @@ function drawReferenceCities() {
 /* ---------------- markers ---------------- */
 function currentMapItems() {
   if (!state.data) return [];
-  if (state.view === "city" || (camera.zoom < stationLayerZoom && !state.query.trim())) {
-    const list = state.view === "city" ? state.data.cities : state.data.cities;
-    if (camera.zoom < stationLayerZoom && !state.query.trim()) {
-      // overview: show the most prominent destination cities
-      return list.slice(0, camera.width < 480 ? 13 : 17);
-    }
-    return list;
+  // 车站层：显示所有到达车站（每个站一个点，淄博/淄博北 各算一个）
+  if (camera.zoom >= stationLayerZoom) {
+    return state.query.trim() && state.view === "city" ? state.data.cities : state.data.stations;
   }
-  if (state.query.trim()) {
-    return state.view === "city" ? state.data.cities : state.data.stations;
+  // 城市层：只显示主要目的地城市（按地区）
+  if (state.view === "city" || !state.query.trim()) {
+    const list = state.data.cities;
+    if (!state.query.trim()) return list.slice(0, camera.width < 480 ? 13 : 17);
+    return list;
   }
   return state.data.stations;
 }
@@ -321,6 +448,8 @@ function boxOverlap(a, b) { return a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && 
 /* 城市按一个点算：同一站名（淄博/淄博北、天津/天津西…）在地图上只画一个点，
  * 取最快的一个作为代表（显示「城市名 最快时长」，点击可看同城全部车站）。 */
 function buildMapMarkers(items) {
+  if (!state.data) return items;
+  const edge = (state.data.edgeStations || {});
   const groups = new Map();
   for (const it of items) {
     if (it.stations) { // city-level item
@@ -331,15 +460,37 @@ function buildMapMarkers(items) {
       continue;
     }
     if (!it.coords) continue;
-    const k = "S|" + (it.city || "") + "|" + it.name;
+    // 同名站（淄博/淄博北、天津/天津西…）在车站层各自显示各自的点与标签；
+    // 只有「不在底图上且同名」时才并入底图代表站（避免画在没有线路的空白处）。
+    let k;
+    if (!edge[it.id]) {
+      const base = baseCityName(it.name);
+      const repId = Object.keys(edge).find((id) => (state.data.stationNames || {})[id] && baseCityName(state.data.stationNames[id][0]) === base && isRepName(state.data.stationNames[id][0]));
+      k = "S|" + (it.city || "") + "|" + (repId || it.name);
+    } else {
+      k = "S|" + (it.city || "") + "|" + it.name;
+    }
     const cur = groups.get(k);
     if (!cur) { groups.set(k, it); continue; }
-    const edge = (state.data.edgeStations || {});
     const aEdge = !!edge[it.id], bEdge = !!edge[cur.id];
     const better = (it.fastest || 0) < (cur.fastest || 0) || ((it.fastest || 0) === (cur.fastest || 0) && aEdge && !bEdge);
     if (better) groups.set(k, it);
   }
-  return Array.from(groups.values());
+  // 若分组里代表条目不在底图上（被归并），则把坐标换成底图上同名代表站的坐标
+  const out = [];
+  for (const it of groups.values()) {
+    if (!it.stations && !edge[it.id]) {
+      const base = baseCityName(it.name);
+      const repId = Object.keys(edge).find((id) => (state.data.stationNames || {})[id] && baseCityName(state.data.stationNames[id][0]) === base && isRepName(state.data.stationNames[id][0]));
+      if (repId && edge[repId]) {
+        const nm = (state.data.stationNames || {})[repId][0];
+        out.push(Object.assign({}, it, { coords: edge[repId], name: nm, _repId: repId }));
+        continue;
+      }
+    }
+    out.push(it);
+  }
+  return out;
 }
 
 
@@ -356,6 +507,12 @@ function isRepName(nm) {
   return nm === b;
 }
 
+function markerCoords(item) {
+  // 若该站名在底图上已有代表站，且本条目本身不在底图上（被归并），
+  // 则将标记画在代表站位置，保持"站名 ↔ 点"一一对应；不同名站不受影响。
+  if (item && !item.stations && item.title && item.id) return item.coords;
+  return item.coords;
+}
 function makeMarker(item, isOrigin) {
   const el = document.createElement("button");
   el.type = "button";
@@ -396,7 +553,16 @@ function drawMarkers() {
   }
   for (const item of buildMapMarkers(items)) {
     if (!item.coords) continue;
-    const m = makeMarker(item, false);
+    let coords = item.coords;
+    if (item.stations && item.stations.length) {
+      // 城市标记落在「最快到达站」的节点上（如 保定 → 保定东），与底图线路对齐
+      const fast = item.stations.slice().sort((a, b) => (a.fastest || 0) - (b.fastest || 0))[0];
+      const st = (state.data.stations || []).find((x) => x.id === fast.id);
+      const edge = (state.data.edgeStations || {});
+      if (st && edge[fast.id]) coords = edge[fast.id];
+      else if (st && st.coords) coords = st.coords;
+    }
+    const m = makeMarker(Object.assign({}, item, { coords }), false);
     if (m.x >= 8 && m.x <= width - 8 && m.y >= 8 && m.y <= height - 8) points.push(m);
   }
   markers.replaceChildren(...points.map((p) => p.el));
@@ -411,7 +577,13 @@ function drawMarkers() {
   ctx.lineWidth = 0.85;
   ctx.strokeStyle = "rgba(192,228,215,.73)";
   for (const p of points) {
-    const box = placeLabel(p.x, p.y, p.labelWidth, p.labelHeight, occupied);
+    let box = placeLabel(p.x, p.y, p.labelWidth, p.labelHeight, occupied);
+    // fallback: allow the label to sit over a railway line (but still not over other labels)
+    if (!box) box = placeLabel(p.x, p.y, p.labelWidth, p.labelHeight, occupied, null);
+    if (!box) {
+      // last resort: a 2-pass nearest-free-spot search ignoring occupied for distant spots
+      box = placeLabelFar(p.x, p.y, p.labelWidth, p.labelHeight, occupied);
+    }
     if (!box) { p.caption.remove(); p.el.classList.add("simple"); continue; }
     const [left, top] = box;
     p.caption.style.left = left + 2 - p.x + "px";
@@ -436,6 +608,24 @@ function placeLabel(x, y, w, h, occupied, segs) {
       if (box[0] < 3 || box[1] < 3 || box[2] > width - 3 || box[3] > height - 3) continue;
       if (occupied.some((o) => boxOverlap(box, o))) continue;
       if (segs && gap <= 14 && segs.some(([[x1, y1], [x2, y2]]) => segmentHitsBox(x1, y1, x2, y2, box))) continue;
+      return box;
+    }
+  }
+  return null;
+}
+
+function placeLabelFar(x, y, w, h, occupied) {
+  const { width, height } = camera;
+  for (const r of [58, 72, 88, 105, 125, 150]) {
+    const cand = [];
+    for (let a = 0; a < 16; a++) {
+      const ang = (Math.PI * 2 * a) / 16;
+      cand.push([x + Math.cos(ang) * r - w / 2, y + Math.sin(ang) * r - h / 2]);
+    }
+    for (const [left, top] of cand) {
+      const box = [left - 1, top - 1, left + w + 1, top + h + 1];
+      if (box[0] < 3 || box[1] < 3 || box[2] > width - 3 || box[3] > height - 3) continue;
+      if (occupied.some((o) => boxOverlap(box, o))) continue;
       return box;
     }
   }
@@ -734,7 +924,29 @@ markers.addEventListener("click", (e) => {
 });
 $("about").addEventListener("click", () => $("about-dialog").showModal());
 document.querySelectorAll("dialog").forEach((d) => d.addEventListener("click", (e) => { if (e.target === d) d.close(); }));
-$("zoom-in").addEventListener("click", () => zoomMap(1.28));
+$("zoom-in").addEventListener("click", () => {
+  // 点一次「＋」直接从城市层进入车站层，并聚焦到石家庄周边（北京/天津方向
+  // 的霸州西、胜芳等站在视野内），再点继续放大细看。
+  if (camera.zoom < stationLayerZoom) {
+    camera.zoom = stationLayerZoom;
+    camera.x = 0; camera.y = 0;
+    drawMap();
+    // focus around Hebei (116.3, 38.9) so 霸州西/胜芳 and 北京-石家庄 corridor are visible
+    if (state.origin.city === "130100") {
+      const [tx, ty] = project([116.15, 38.75]);
+      camera.x -= (tx - camera.width / 2) * 0.55;
+      camera.y -= (ty - camera.height / 2) * 0.55;
+      // clamp so we never show empty outside the view bounds
+      const maxX = camera.width * camera.zoom * 0.5, maxY = camera.height * camera.zoom * 0.5;
+      camera.x = Math.max(-maxX, Math.min(maxX, camera.x));
+      camera.y = Math.max(-maxY, Math.min(maxY, camera.y));
+      drawMap();
+    }
+    return;
+  }
+  zoomMap(1.28);
+});
+
 $("zoom-out").addEventListener("click", () => zoomMap(1 / 1.28));
 $("map-reset").addEventListener("click", () => { camera.zoom = 1; camera.x = 0; camera.y = 0; drawMap(); });
 let drag;
@@ -760,6 +972,10 @@ async function boot() {
     state.meta = meta;
     state.geo = geo;
     state.borders = borders.rings || [];
+    loadTerrain();
+    fetch("/basemap.json").then((r) => (r.ok ? r.json() : null)).then((bm) => {
+      if (bm && Array.isArray(bm.borders) && bm.borders.length) { state.borders = bm.borders; if (state.data) drawMap(); }
+    }).catch(() => {});
     $("about-snapshot").textContent = "快照发布于 " + meta.snapshot + "，覆盖 " + meta.dates[0] + " 至 " + meta.dates[meta.dates.length - 1] + " 的直达车次记录。";
     // initial origin from URL hash or default Shijiazhuang
     let cityId = "130100";

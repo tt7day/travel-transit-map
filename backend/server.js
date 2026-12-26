@@ -185,7 +185,7 @@ function networkLines(snapshot, originStop) {
   const isHS = /高速线|客专|城际|高铁|客运专线/;
   // named intercity/high-speed corridors whose upstream name has no 高速线/客专
   // keyword (e.g. 广九线 carries D/C trains between 广州/广州东/新塘/东莞)
-  const isHSNamed = new Set(["广九线", "广湛高速线", "广清城际线", "穗深城际线", "新塘联络线", "花广联络线"]);
+  const isHSNamed = new Set(["广九线", "广湛高速线", "广清城际线", "穗深城际线", "新塘联络线", "花广联络线", "霸徐线"]);
   if (!RAIL_LINES.hsStations) {
     const hs = new Set();
     for (const [name, seq] of Object.entries(RAIL_LINES.lines)) {
@@ -368,6 +368,107 @@ function networkLines(snapshot, originStop) {
   for (let i = segments.length - 1; i >= 0; i--) {
     const [a, b] = segments[i];
     if (!nameOf(a) || !nameOf(b)) segments.splice(i, 1);
+  }
+  // 剪掉「不接可达站的折返岔」：圈外站（不在可达集合）度数 ==2 且两个邻居都是
+  // 可达站，它只是补线在可达站之间多插的一个点（如 临淄北 夹在 淄博 与 青州市北
+  // 之间、昌乐 夹在 青州市北 与 潍坊北 之间）。剪掉它两侧的边，两个可达站直接
+  // 相连，避免地图上出现回头线/折返线。
+  {
+    const degMap = () => {
+      const deg = new Map();
+      const nbr = new Map();
+      for (const [a, b] of segments) {
+        deg.set(a, (deg.get(a) || 0) + 1);
+        deg.set(b, (deg.get(b) || 0) + 1);
+        if (!nbr.has(a)) nbr.set(a, []);
+        if (!nbr.has(b)) nbr.set(b, []);
+        nbr.get(a).push(b); nbr.get(b).push(a);
+      }
+      return { deg, nbr };
+    };
+    const hasSeg = (a, b) => segments.some(([x, y]) => (x === a && y === b) || (x === b && y === a));
+    for (let pass = 0; pass < 8; pass++) {
+      const { deg, nbr } = degMap();
+      // find a ghost station: not reachable, degree 2, both neighbours reachable
+      let target = null;
+      for (const [sid, d] of deg) {
+        if (d !== 2) continue;
+        if (reachable.has(sid)) continue;
+        const ns = nbr.get(sid) || [];
+        if (ns.length === 2 && ns.every((n) => reachable.has(n))) { target = { sid, ns }; break; }
+      }
+      if (!target) break;
+      const { sid, ns } = target;
+      // remove the two edges to sid, connect its two neighbours directly
+      for (let i = segments.length - 1; i >= 0; i--) {
+        const [a, b] = segments[i];
+        if (a === sid || b === sid) segments.splice(i, 1);
+      }
+      if (!hasSeg(ns[0], ns[1])) segments.push([ns[0], ns[1]]);
+    }
+  }
+  // 删掉「跳停直连」段（同一通道只画一条线）：
+  // 一个段如果两端还能沿已画出的其它分段走通（2 站以上），它就是「跳停」造成
+  // 的重复平行线（如 德州东—济南西 与 德州东—平原东—禹城东—齐河—济南西），
+  // 删掉直连那条，保留逐站路径。
+  // 注意：只删「不是该走廊唯一连接」的段 —— 也就是删除后 a、b 仍在同一连通分量里。
+  {
+    const segKeyOf = (a, b) => (a < b ? a + "|" + b : b + "|" + a);
+    const adjMap = new Map();
+    for (const [a, b] of segments) {
+      if (!adjMap.has(a)) adjMap.set(a, []);
+      if (!adjMap.has(b)) adjMap.set(b, []);
+      adjMap.get(a).push(b); adjMap.get(b).push(a);
+    }
+    const connectedWithout = (a, b) => {
+      const seen = new Set([a]);
+      const q = [a];
+      while (q.length) {
+        const cur = q.shift();
+        if (cur === b) return true;
+        for (const nx of adjMap.get(cur) || []) {
+          if (cur === a && nx === b) continue;
+          if (!seen.has(nx)) { seen.add(nx); q.push(nx); }
+        }
+      }
+      return false;
+    };
+    const removed = new Set();
+    for (let i = segments.length - 1; i >= 0; i--) {
+      const [a, b] = segments[i];
+      const k = segKeyOf(a, b);
+      if (removed.has(k)) continue;
+      if (!connectedWithout(a, b)) continue;
+      // rebuild adjacency without this edge to confirm connectivity is preserved
+      const tmpAdj = new Map();
+      for (let j = 0; j < segments.length; j++) {
+        if (j === i) continue;
+        const [x, y] = segments[j];
+        if (!tmpAdj.has(x)) tmpAdj.set(x, []);
+        if (!tmpAdj.has(y)) tmpAdj.set(y, []);
+        tmpAdj.get(x).push(y); tmpAdj.get(y).push(x);
+      }
+      // BFS in tmpAdj
+      const seen = new Set([a]); const q = [a]; let ok = false;
+      while (q.length) {
+        const cur = q.shift();
+        if (cur === b) { ok = true; break; }
+        for (const nx of tmpAdj.get(cur) || []) {
+          if (!seen.has(nx)) { seen.add(nx); q.push(nx); }
+        }
+      }
+      if (!ok) continue;
+      // keep the edge if it is the only way (already checked); remove otherwise
+      segments.splice(i, 1);
+      removed.add(k);
+      // rebuild adjacency map for next iterations
+      adjMap.clear();
+      for (const [x, y] of segments) {
+        if (!adjMap.has(x)) adjMap.set(x, []);
+        if (!adjMap.has(y)) adjMap.set(y, []);
+        adjMap.get(x).push(y); adjMap.get(y).push(x);
+      }
+    }
   }
   // recompute coords/names only for surviving stations
   const alive = new Set();

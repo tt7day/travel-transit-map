@@ -79,14 +79,15 @@ h1 strong{color:#276b4e;font-weight:800}
 .band-three{--band:var(--three);--shade:#8b462b;--wash:#f9e8de}
 .map-credit{position:absolute;right:13px;bottom:10px;color:#adc7bb;font:9px/1 Arial,sans-serif;pointer-events:none}
 .map-pin{position:absolute;z-index:2;width:0;height:0;padding:0;border:0;background:transparent;color:#eefbf3;white-space:nowrap;pointer-events:none}
-.map-pin .dot{position:absolute;left:0;top:0;transform:translate(-50%,-50%);width:10px;height:10px;border:1px solid #13362d;outline:1px solid #e0f5e5a0;box-shadow:0 0 8px #b2f8b770;pointer-events:auto}
+.map-pin .dot{position:absolute;left:0;top:0;transform:translate(-50%,-50%);width:10px;height:10px;border:1.2px solid #0d2b28;outline:1px solid #e0f5e5b0;box-shadow:0 0 8px #b2f8b770;pointer-events:auto}
+.map-pin.station-pin .dot{width:8px;height:8px}
 .pin-caption{position:absolute;left:0;top:0;width:max-content;background:#0c2a26ec;border:1px solid #bbf4d137;padding:3px 6px;border-radius:5px;line-height:1.15;font-size:11px;font-weight:680;pointer-events:auto}
 .map-pin:focus-visible .pin-caption,.map-pin:focus-visible .dot{outline:2px solid #f2ffd7;outline-offset:2px}
 .pin-caption em{font:650 11px/1 Arial,sans-serif;color:var(--band);margin-left:5px}
 .map-pin:hover,.map-pin:focus-visible,.map-pin.current{z-index:3}
 .map-pin:hover .pin-caption,.map-pin.current .pin-caption{background:#205440}
 .map-pin.origin-point{color:#14372a;--band:#e3f39b;z-index:3}
-.origin-point .dot{width:13px;height:13px;outline:1.5px solid #efffc3}
+.origin-point .dot{width:13px;height:13px;background:#e3f39b!important;border:1.5px solid #14372a;outline:2px solid #efffc3;box-shadow:0 0 14px #e3f39b90}
 .origin-point .pin-caption{background:#e3f39b;color:#183b2d;border-color:#efffc3;box-shadow:0 1px 12px #03171066;font-size:12px}
 .results{display:flex;flex-direction:column;background:var(--white);border:1px solid var(--edge)}
 .results-head{padding:16px 16px 13px 18px;display:flex;align-items:center;justify-content:space-between;gap:8px;border-bottom:1px solid #e4eae1;flex:none}
