@@ -426,7 +426,9 @@ function referenceCities() {
   const have = new Set(items.map((x) => x.city || x.id));
   if (state.origin.city) have.add(state.origin.city);
   if (state.origin.station) have.add(state.origin.station);
-  return (state.geo ? state.geo.cities : []).filter((c) => !have.has(c.id) && c.coords && !c.districts)
+  // districts 为 [] 的空数组在 JS 里也是 truthy，不能用 !c.districts 判断；
+  // 只有直辖市（北京/天津/上海/重庆）带非空 districts 才跳过。
+  return (state.geo ? state.geo.cities : []).filter((c) => !have.has(c.id) && c.coords && !(c.districts && c.districts.length))
     .map((c) => ({ id: c.id, name: c.name, coords: c.coords }));
 }
 
@@ -438,17 +440,33 @@ function visibleReferenceCities() {
 }
 
 function drawReferenceCities() {
+  // 参考城市只在城市层（首屏，zoom < stationLayerZoom）显示：淡色半透明地名，
+  // 让全国其他城市（尤其圈外最远端城市，如 潍坊/枣庄/武汉/襄阳/周口/洛阳）也能看到名字；
+  // 进入车站层后就不再显示，避免干扰站名与线路。
+  if (camera.zoom >= stationLayerZoom) return;
   ctx.save();
-  ctx.globalAlpha = 0.5;
-  ctx.fillStyle = "#c1cfca";
-  // 参考城市字号为原来的一半，名称紧贴地理坐标，位于铁路和站点之下
-  ctx.font = camera.width < 480 ? "500 3px sans-serif" : "500 3.5px sans-serif";
+  ctx.font = camera.width < 480 ? "500 5px sans-serif" : "500 6.5px sans-serif";
   ctx.textBaseline = "middle";
   ctx.textAlign = "left";
-  for (const { name, coords: [lon, lat] } of visibleReferenceCities()) {
+  const drawn = [];
+  const pad = 3;
+  for (const { name, coords: [lon, lat], major } of visibleReferenceCities()) {
     const [x, y] = project([lon, lat]);
-    ctx.beginPath(); ctx.arc(x, y, 1.6, 0, Math.PI * 2); ctx.fill();
-    ctx.fillText(name, x + 2.4, y);
+    if (x < 6 || x > camera.width - 6 || y < 6 || y > camera.height - 6) continue;
+    const w = ctx.measureText(name).width;
+    const box = [x + 2 - 1, y - pad - 1, x + 2 + w + 1, y + pad + 1];
+    // 简单避让：压在已画出的标签上就跳过（保证地名都能看清）
+    if (drawn.some((b) => box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1])) continue;
+    drawn.push(box);
+    ctx.globalAlpha = major ? 0.86 : 0.7;
+    ctx.fillStyle = major ? "#eaf5f1" : "#d0e0da";
+    // 深色描边打底，压在深青绿地形上也能看清
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = "rgba(4,22,20,.9)";
+    ctx.lineJoin = "round";
+    ctx.strokeText(name, x + 2.8, y);
+    ctx.beginPath(); ctx.arc(x, y, major ? 1.8 : 1.4, 0, Math.PI * 2); ctx.fill();
+    ctx.fillText(name, x + 2.8, y);
   }
   ctx.restore();
 }
