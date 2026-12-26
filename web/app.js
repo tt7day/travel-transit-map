@@ -54,6 +54,7 @@ const ctx = canvas.getContext("2d");
 const camera = { zoom: 1, x: 0, y: 0, width: 0, height: 0, fitted: false, w: 0, s: 0, e: 0, n: 0 };
 const CHINA = { w: 73, s: 18, e: 135, n: 53.6 };
 const stationLayerZoom = 1.6;
+const countyLayerZoom = 3.2;
 const hovered = { item: null };
 
 function viewBounds() {
@@ -281,12 +282,25 @@ function drawNetworkStations(width, height) {
     // 城市按一个点算：被归并到代表站的站点（淄博北/天津西…）不再单独显示站名
     if (res.collapsed && res.collapsed[sid]) continue;
     if (res.hidden && res.hidden.includes(sid)) continue;
-
+    // 已经由 HTML 站标（深色胶囊 + 引线）显示的站，不再在画布上重复画一遍文字胶囊
+    if (dest.has(sid)) continue;
+    // 分级显示：车站层只标城市级主站（站名=城市名）；县级/次级站（东/西/南/北/机场等）
+    // 只在最大缩放（>=4）时标注，避免中层级被小站名挤满。
+    // 车站层只保留「城市名对应主站」（站名=城市名）与关键验收站（霸州西/胜芳/定州东/白洋淀/平遥古城），
+    // 其余次级站（东/西/南/北/机场等）只在最大缩放（>=4）展开。
+    if (camera.zoom < countyLayerZoom) {
+      const stCity = (res.stationCity || {})[sid] || "";
+      const cityName = (state.data.cities || []).find((c) => c.id === stCity);
+      const cname = cityName ? cityName.name : "";
+      const stObj = (res.stations || []).find((s) => s.id === sid);
+      const ok = isCityLevelStation(nm, cname) || (stObj && (stObj.fastest <= 60 || (stObj.count || 0) >= 6));
+      if (!ok) continue;
+    }
     tiers.push({ sid, name: nm, coords: coords[sid], major: dest.has(sid) });
   }
   tiers.sort((a, b) => (a.major === b.major ? a.name.length - b.name.length : a.major ? -1 : 1));
-  // progressive reveal: 城市层 show only major destination stations, 车站层 more, 继续放大 all
-  const limit = camera.zoom >= 3 ? tiers.length : tiers.length;
+  // progressive reveal: only pin (dest) stations get text chips; backbone stations get dots only
+  const limit = 0;
   const placed = [];
   const segs = railSegments();
   state.stationLabelBoxes = [];
@@ -294,24 +308,33 @@ function drawNetworkStations(width, height) {
   ctx.textBaseline = "middle";
   ctx.textAlign = "left";
   let count = 0;
+  const minGap = (w2, h2) => [8, 9, 10, 11, 12];
   for (const t of tiers) {
     if (count >= limit) break;
     const [x, y] = project(t.coords);
     if (x < 14 || x > width - 14 || y < 14 || y > height - 14) continue;
     const labelH = 13;
     const tw = Math.max(20, measureName(t.sid, t.name).width + 8);
-    const box = placeLabel(x, y, tw, labelH, placed, segs);
+    // 优先把标签紧贴圆点放（gap 8~12，短引线几乎看不出），实在放不下才用大 gap；
+    // 兜底时先允许压到线路，再允许用远方空白位。
+    let box = null;
+    for (const gap of [8, 9, 10, 11, 12]) {
+      box = placeLabel(x, y, tw, labelH, placed, null, gap);
+      if (box) break;
+    }
+    if (!box) box = placeLabel(x, y, tw, labelH, placed, segs, 9);
+    if (!box) box = placeLabel(x, y, tw, labelH, placed, null, 14);
     if (!box) continue;
     placed.push(box);
     state.stationLabelBoxes.push(box);
     count++;
     const w = box[2] - box[0], h = box[3] - box[1];
     const cx = box[0] + w / 2, cy = box[1] + h / 2;
-    const moved = Math.abs(cx - x) > 12 || Math.abs(cy - y) > 12;
+    const px = Math.max(box[0] + 2, Math.min(x, box[2] - 2));
+    const py = Math.max(box[1] + 2, Math.min(y, box[3] - 2));
+    const moved = Math.hypot(px - x, py - y) > 26;
     if (moved) {
       // thin, pale leader from the dot to the label edge (closest point)
-      const px = Math.max(box[0] + 2, Math.min(x, box[2] - 2));
-      const py = Math.max(box[1] + 2, Math.min(y, box[3] - 2));
       ctx.strokeStyle = "rgba(210,222,216,.5)";
       ctx.lineWidth = 0.6;
       ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(px, py); ctx.stroke();
@@ -428,11 +451,36 @@ function drawReferenceCities() {
 }
 
 /* ---------------- markers ---------------- */
+
+/* 站点级别：站名与所属城市名相同（或为其简称）的算「城市级主站」，
+ * 其余（东/西/南/北/机场/镇名等）算「县级/次级站」。放最大时才显示次级站。 */
+function isCityLevelStation(name, cityName) {
+  if (!cityName) return true;
+  const base = String(cityName).replace(/市$/, "");
+  return name === cityName || name === base || name === base + "站";
+}
+function isCityLevelItem(item) {
+  if (item.stations) return true;                       // city-level item
+  return isCityLevelStation(item.name, item.cityName);  // station item
+}
+
+
+
 function currentMapItems() {
   if (!state.data) return [];
-  // 车站层：显示所有到达车站（每个站一个点，淄博/淄博北 各算一个）
-  if (camera.zoom >= stationLayerZoom) {
+  // 最大缩放（>= 4）：显示全部车站（含县级/次级小站）
+  if (camera.zoom >= countyLayerZoom) {
     return state.query.trim() && state.view === "city" ? state.data.cities : state.data.stations;
+  }
+  // 车站层（1.6 起）：只显示城市级主站；县级/次级站（东/西/南/北/机场等）只在
+  // 最大缩放（>=4）时展开，避免中层级就挤满小站。
+  if (camera.zoom >= stationLayerZoom) {
+    if (state.query.trim() && state.view === "city") return state.data.cities;
+    const all = state.data.stations;
+    if (camera.zoom >= countyLayerZoom) return all;
+    // 车站层：城市级主站 + 60 分钟内或车次多的站（地级市重要站，如图片基准），
+    // 县镇级（较小车程/车次少）只在最大缩放展开。
+    return all.filter((s) => isCityLevelItem(s) || (s.fastest != null && s.fastest <= 60) || (s.count || 0) >= 6);
   }
   // 城市层：只显示主要目的地城市（按地区）
   if (state.view === "city" || !state.query.trim()) {
@@ -440,7 +488,7 @@ function currentMapItems() {
     if (!state.query.trim()) return list.slice(0, camera.width < 480 ? 13 : 17);
     return list;
   }
-  return state.data.stations;
+  return state.data.stations.filter((s) => isCityLevelItem(s));
 }
 
 function boxOverlap(a, b) { return a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]; }
@@ -577,31 +625,46 @@ function drawMarkers() {
   ctx.lineWidth = 0.85;
   ctx.strokeStyle = "rgba(192,228,215,.73)";
   for (const p of points) {
-    let box = placeLabel(p.x, p.y, p.labelWidth, p.labelHeight, occupied);
-    // fallback: allow the label to sit over a railway line (but still not over other labels)
-    if (!box) box = placeLabel(p.x, p.y, p.labelWidth, p.labelHeight, occupied, null);
-    if (!box) {
-      // last resort: a 2-pass nearest-free-spot search ignoring occupied for distant spots
-      box = placeLabelFar(p.x, p.y, p.labelWidth, p.labelHeight, occupied);
+    // 优先把标签紧贴圆点放（gap 7~11）：这样引线几乎不出现，像截图中那样
+    let box = null;
+    for (const gap of [7, 8, 9, 10, 11, 12]) {
+      box = placeLabel(p.x, p.y, p.labelWidth, p.labelHeight, occupied, null, gap);
+      if (box) break;
     }
+    if (!box) box = placeLabel(p.x, p.y, p.labelWidth, p.labelHeight, occupied, null, 14);
+    if (!box) box = placeLabel(p.x, p.y, p.labelWidth, p.labelHeight, occupied, null);
+    if (!box) box = placeLabel(p.x, p.y, p.labelWidth, p.labelHeight, occupied, railSegments(), 30);
+    if (!box) box = placeLabelFar(p.x, p.y, p.labelWidth, p.labelHeight, occupied);
     if (!box) { p.caption.remove(); p.el.classList.add("simple"); continue; }
     const [left, top] = box;
     p.caption.style.left = left + 2 - p.x + "px";
     p.caption.style.top = top + 2 - p.y + "px";
-    ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(Math.max(left + 2, Math.min(p.x, left + p.labelWidth)), Math.max(top + 2, Math.min(p.y, top + p.labelHeight))); ctx.stroke();
+    // 只有标签真的被挪开（偏离 > 18px）才画引线，否则直接贴着圆点不画线
+    const gx = Math.max(left + 2, Math.min(p.x, left + p.labelWidth));
+    const gy = Math.max(top + 2, Math.min(p.y, top + p.labelHeight));
+    const dist = Math.hypot(gx - p.x, gy - p.y);
+    if (dist > 26) {
+      ctx.strokeStyle = "rgba(192,228,215,.6)";
+      ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(gx, gy); ctx.stroke();
+    }
     occupied.push(box);
   }
   ctx.restore();
 }
 
-function placeLabel(x, y, w, h, occupied, segs) {
+function placeLabel(x, y, w, h, occupied, segs, forcedGap) {
   const { width, height } = camera;
+  const gaps = forcedGap != null ? [forcedGap] : [9, 14, 21, 30, 42, 56];
   // try nearest-first: right, left, above, below, then the four corners at increasing distance
-  for (const gap of [9, 14, 21, 30, 42, 56]) {
+  for (const gap of gaps) {
     const positions = [
       [x + gap, y - h / 2], [x - gap - w, y - h / 2],
       [x - w / 2, y - gap - h], [x - w / 2, y + gap],
       [x + gap, y - gap - h], [x - gap - w, y - gap - h], [x + gap, y + gap], [x - gap - w, y + gap],
+      // 紧贴圆点的少量偏移（标签压在圆点半边附近，仍不用引线）
+      [x + gap * 0.55, y - h + 2], [x - w + gap * 0.55, y - h + 2],
+      [x + gap * 0.55, y - 2], [x - w + gap * 0.55, y - 2],
+      [x + gap, y - h * 0.78], [x - gap - w, y - h * 0.78],
     ];
     for (const [left, top] of positions) {
       const box = [left - 1, top - 1, left + w + 1, top + h + 1];
