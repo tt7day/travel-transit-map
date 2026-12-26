@@ -370,6 +370,7 @@ function drawNetworkStations(width, height) {
   for (const t of tiers) labelled.add(t.sid);
   for (const sid of Object.keys(coords)) {
     if (sid === origin || captionIds.has(sid)) continue;
+    if (dest.has(sid)) continue;   // 到达站由 HTML 圆点显示，画布不再叠画圆点
     if (labelled.has(sid)) continue;
     const nm = names[sid] ? names[sid][0] : "";
     if (!nm || !/[\u4e00-\u9fff]/.test(nm)) continue;
@@ -492,6 +493,7 @@ function currentMapItems() {
 }
 
 function boxOverlap(a, b) { return a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]; }
+function boxOverlapLoosely(a, b, tol) { return a[0] < b[2] - tol && a[2] > b[0] + tol && a[1] < b[3] - tol && a[3] > b[1] + tol; }
 
 /* 城市按一个点算：同一站名（淄博/淄博北、天津/天津西…）在地图上只画一个点，
  * 取最快的一个作为代表（显示「城市名 最快时长」，点击可看同城全部车站）。 */
@@ -615,39 +617,83 @@ function drawMarkers() {
   }
   markers.replaceChildren(...points.map((p) => p.el));
   state.captionedIds = new Set(points.filter((p) => !p.isOrigin && p.el.dataset.destination).map((p) => p.el.dataset.destination));
+  // 每个 pin 的圆点占位单独标记，供标签判断时排除「自己的圆点」
   for (const p of points) {
     p.labelWidth = p.caption.offsetWidth;
     p.labelHeight = p.caption.offsetHeight;
-    const gap = p.isOrigin ? 9 : 7;
-    occupied.push([p.x - gap, p.y - gap, p.x + gap, p.y + gap]);
+    const gap = p.isOrigin ? 10 : 5;
+    p._dotBox = [p.x - gap, p.y - gap, p.x + gap, p.y + gap];
   }
   ctx.save();
   ctx.lineWidth = 0.85;
   ctx.strokeStyle = "rgba(192,228,215,.73)";
-  for (const p of points) {
-    // 优先把标签紧贴圆点放（gap 7~11）：这样引线几乎不出现，像截图中那样
-    let box = null;
-    for (const gap of [7, 8, 9, 10, 11, 12]) {
-      box = placeLabel(p.x, p.y, p.labelWidth, p.labelHeight, occupied, null, gap);
-      if (box) break;
+  // 标签摆放：以圆点为中心，在 16 个方向上由近到远找空位（环半径 18–72px）。
+  //  - 标签只要能在圆点旁放下，就直接贴着圆点（不画引线）；
+  //  - 只有标签边沿离圆点超过 24px 时才补一条细短引线；
+  //  - 放不下就只留圆点（不显示文字），不做长距离引线。
+  const nearRings = [18, 22, 26, 30, 34, 38, 42, 46, 50, 55, 60, 66, 72];
+  const midRings = [];
+  const dirs = [];
+  for (let deg = 0; deg < 360; deg += 22.5) {
+    const rad = (deg * Math.PI) / 180;
+    dirs.push([Math.cos(rad), Math.sin(rad)]);
+  }
+  const placed = [];
+  const tryPlace = (p, rings) => {
+    const w = p.labelWidth, h = p.labelHeight;
+    for (const r of rings) {
+      for (const [dx, dy] of dirs) {
+        // 椭圆半径：横向需要更多空间（标签宽），纵向够高低即可
+        const rx = dx * (r + w / 2 - 6), ry2 = dy * (r + h / 2 - 4);
+        const left = p.x + rx - w / 2, top = p.y + ry2 - h / 2;
+        const box = [left - 1, top - 1, left + w + 1, top + h + 1];
+        if (box[0] < 3 || box[1] < 3 || box[2] > width - 3 || box[3] > height - 3) continue;
+        if (occupied.some((o) => boxOverlap(box, o))) continue;
+        // 允许压到别的圆点（圆点在标签下面仍然看得见），只避让别的标签与控件
+        if (placed.some((o) => boxOverlap(box, o))) continue;
+        return box;
+      }
     }
-    if (!box) box = placeLabel(p.x, p.y, p.labelWidth, p.labelHeight, occupied, null, 14);
-    if (!box) box = placeLabel(p.x, p.y, p.labelWidth, p.labelHeight, occupied, null);
-    if (!box) box = placeLabel(p.x, p.y, p.labelWidth, p.labelHeight, occupied, railSegments(), 30);
-    if (!box) box = placeLabelFar(p.x, p.y, p.labelWidth, p.labelHeight, occupied);
-    if (!box) { p.caption.remove(); p.el.classList.add("simple"); continue; }
+    return null;
+  };
+  // 紧贴放置（允许 2px 轻微贴边，换取更多标签贴在圆点旁）
+  const tryPlace2 = (p, rings) => {
+    const w = p.labelWidth, h = p.labelHeight;
+    for (const r of rings) {
+      for (const [dx, dy] of dirs) {
+        const rx = dx * (r + w / 2 - 6), ry2 = dy * (r + h / 2 - 4);
+        const left = p.x + rx - w / 2, top = p.y + ry2 - h / 2;
+        const box = [left - 1, top - 1, left + w + 1, top + h + 1];
+        if (box[0] < 3 || box[1] < 3 || box[2] > width - 3 || box[3] > height - 3) continue;
+        if (occupied.some((o) => boxOverlapLoosely(box, o, 2))) continue;
+        if (placed.some((o) => boxOverlapLoosely(box, o, 2))) continue;
+        return box;
+      }
+    }
+    return null;
+  };
+  const showLabel = (p, box) => {
     const [left, top] = box;
     p.caption.style.left = left + 2 - p.x + "px";
     p.caption.style.top = top + 2 - p.y + "px";
-    // 只有标签真的被挪开（偏离 > 18px）才画引线，否则直接贴着圆点不画线
+    // 只有标签离圆点确实较远（> 15px）时才画一小段细引线；贴着的就不画
     const gx = Math.max(left + 2, Math.min(p.x, left + p.labelWidth));
     const gy = Math.max(top + 2, Math.min(p.y, top + p.labelHeight));
     const dist = Math.hypot(gx - p.x, gy - p.y);
-    if (dist > 26) {
-      ctx.strokeStyle = "rgba(192,228,215,.6)";
+    if (dist > 24) {
+      ctx.strokeStyle = "rgba(192,228,215,.42)";
+      ctx.lineWidth = 0.7;
       ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(gx, gy); ctx.stroke();
     }
-    occupied.push(box);
+    placed.push(box);
+  };
+  // 近位（无引线） → 放不下退到 34–44px（很短引线） → 再不行就只留圆点
+  for (const p of points) {
+    let box = tryPlace(p, nearRings);
+    if (!box) box = tryPlace2(p, nearRings);
+    if (!box) box = tryPlace(p, midRings);
+    if (box) { showLabel(p, box); continue; }
+    p.caption.remove(); p.el.classList.add("simple");
   }
   ctx.restore();
 }
