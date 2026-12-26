@@ -185,7 +185,7 @@ function networkLines(snapshot, originStop) {
   const isHS = /高速线|客专|城际|高铁|客运专线/;
   // named intercity/high-speed corridors whose upstream name has no 高速线/客专
   // keyword (e.g. 广九线 carries D/C trains between 广州/广州东/新塘/东莞)
-  const isHSNamed = new Set(["广九线", "广湛高速线", "广清城际线", "穗深城际线", "新塘联络线", "花广联络线", "霸徐线"]);
+  const isHSNamed = new Set(["广九线", "广湛高速线", "广清城际线", "穗深城际线", "新塘联络线", "花广联络线", "霸徐线", "津保线"]);
   if (!RAIL_LINES.hsStations) {
     const hs = new Set();
     for (const [name, seq] of Object.entries(RAIL_LINES.lines)) {
@@ -468,6 +468,27 @@ function networkLines(snapshot, originStop) {
         if (!adjMap.has(y)) adjMap.set(y, []);
         adjMap.get(x).push(y); adjMap.get(y).push(x);
       }
+    }
+  }
+  // 剪掉没有站点的「死线头」：从圈外站（hidden 候选）出发逐层剥掉度数 0/1 的叶子，
+  // 直到遇到可达站为止。这样 潍坊北→高密/胶州北/高密北 这种整段都不在 3 小时圈内、
+  // 画出来也没有站点的补线尾巴会被剪掉，地图上就不会出现「有铁路没站点」的线头。
+  {
+    for (let pass = 0; pass < 20; pass++) {
+      const deg = new Map();
+      for (const [a, b] of segments) {
+        deg.set(a, (deg.get(a) || 0) + 1);
+        deg.set(b, (deg.get(b) || 0) + 1);
+      }
+      let cut = 0;
+      for (let i = segments.length - 1; i >= 0; i--) {
+        const [a, b] = segments[i];
+        const da = deg.get(a) || 0, db = deg.get(b) || 0;
+        // 一端是圈外叶子（度数 1）→ 剪掉这条边（反复剥，整条死链都会被剥掉；不影响可达站）
+        if (da === 1 && !reachable.has(a)) { segments.splice(i, 1); cut++; continue; }
+        if (db === 1 && !reachable.has(b)) { segments.splice(i, 1); cut++; continue; }
+      }
+      if (!cut) break;
     }
   }
   // recompute coords/names only for surviving stations
