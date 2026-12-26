@@ -418,18 +418,53 @@ function originCoords() {
 }
 
 /* ---------------- reference cities ---------------- */
+/* 参考城市 = 高铁线画到的城市：底图 edgeStations 里每个站都属于某个城市
+ * （stationCity 映射），城市中心取该城市在底图上的站点坐标（而不是 geo 里的
+ * 行政区中心）。首屏城市层只展示这 41 个城市中被裁剪掉的那些（如 武汉、襄阳、
+ * 潍坊、枣庄、周口…），这样「铁路线画到哪里，城市名字就跟到哪里」。 */
+function onLineCities() {
+  const res = state.data;
+  if (!res || !res.edgeStations) return [];
+  const cityOf = res.stationCity || {};
+  const names = res.stationNames || {};
+  const groups = new Map(); // cityId -> { id, name, stations: [{sid,name,coords}] }
+  for (const [sid, coords] of Object.entries(res.edgeStations)) {
+    if (!coords) continue;
+    const cid = cityOf[sid];
+    if (!cid) continue;
+    const nm = names[sid] || "";
+    if (!nm) continue;
+    if (!groups.has(cid)) groups.set(cid, { id: cid, name: "", stations: [] });
+    const g = groups.get(cid);
+    g.stations.push({ sid, name: nm, coords });
+  }
+  const out = [];
+  const geoById = new Map((state.geo && state.geo.cities || []).map((c) => [c.id, c]));
+  for (const g of groups.values()) {
+    const geo = geoById.get(g.id);
+    // 城市名优先用行政区名（洛阳龙门→洛阳）；没有区划记录时退回站点名去后缀
+    // （青州市北→青州市→青州）
+    const base = g.stations[0].name.replace(/站$/, "").replace(/(?:航空港|机场)$/, "").replace(/[东西南北]$/, "").replace(/市$/, "");
+    g.name = (geo && geo.name) || base || g.stations[0].name;
+    // 代表点：优先与城市名同名的站（武汉→武汉），其次名字以城市名开头的站（潍坊北），再次首个站
+    const rep = g.stations.find((x) => x.name === g.name)
+      || g.stations.find((x) => x.name === base)
+      || g.stations.find((x) => x.name.startsWith(g.name) || x.name.startsWith(base))
+      || g.stations[0];
+    g.coords = rep.coords;
+    out.push({ id: g.id, name: g.name, coords: g.coords, sid: rep.sid });
+  }
+  return out;
+}
+
 function referenceCities() {
-  // Cities in geo that are not reachable within the current map viewport but visible on screen.
-  // We use the current snapshot's "no direct" info from state.data? Keep it light: show grey dots
-  // for all big cities in view that are not part of current results.
+  // 只保留「高铁线画到的城市」：它们不在首屏的城市标记里（城市层只取前 17 个，
+  // 或车站层没显示到这个城市主站），需要单独标名字。
   const items = currentMapItems();
   const have = new Set(items.map((x) => x.city || x.id));
   if (state.origin.city) have.add(state.origin.city);
   if (state.origin.station) have.add(state.origin.station);
-  // districts 为 [] 的空数组在 JS 里也是 truthy，不能用 !c.districts 判断；
-  // 只有直辖市（北京/天津/上海/重庆）带非空 districts 才跳过。
-  return (state.geo ? state.geo.cities : []).filter((c) => !have.has(c.id) && c.coords && !(c.districts && c.districts.length))
-    .map((c) => ({ id: c.id, name: c.name, coords: c.coords }));
+  return onLineCities().filter((c) => !have.has(c.id) && c.coords);
 }
 
 function visibleReferenceCities() {
@@ -440,9 +475,9 @@ function visibleReferenceCities() {
 }
 
 function drawReferenceCities() {
-  // 参考城市只在城市层（首屏，zoom < stationLayerZoom）显示：淡色半透明地名，
-  // 让全国其他城市（尤其圈外最远端城市，如 潍坊/枣庄/武汉/襄阳/周口/洛阳）也能看到名字；
-  // 进入车站层后就不再显示，避免干扰站名与线路。
+  // 参考城市只在城市层（首屏，zoom < stationLayerZoom）显示：高铁线画到但首屏
+  // 没做城市标记的那些城市（如 武汉/襄阳/潍坊/枣庄/周口/洛阳…），淡色地名 + 小圆点，
+  // 让「线画到哪儿，城市名就到哪儿」；进入车站层后由站点名接管，不再显示避免干扰。
   if (camera.zoom >= stationLayerZoom) return;
   ctx.save();
   ctx.font = camera.width < 480 ? "500 5px sans-serif" : "500 6.5px sans-serif";
@@ -450,7 +485,7 @@ function drawReferenceCities() {
   ctx.textAlign = "left";
   const drawn = [];
   const pad = 3;
-  for (const { name, coords: [lon, lat], major } of visibleReferenceCities()) {
+  for (const { name, coords: [lon, lat] } of visibleReferenceCities()) {
     const [x, y] = project([lon, lat]);
     if (x < 6 || x > camera.width - 6 || y < 6 || y > camera.height - 6) continue;
     const w = ctx.measureText(name).width;
@@ -458,14 +493,14 @@ function drawReferenceCities() {
     // 简单避让：压在已画出的标签上就跳过（保证地名都能看清）
     if (drawn.some((b) => box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1])) continue;
     drawn.push(box);
-    ctx.globalAlpha = major ? 0.86 : 0.7;
-    ctx.fillStyle = major ? "#eaf5f1" : "#d0e0da";
+    ctx.globalAlpha = 0.8;
+    ctx.fillStyle = "#dfece7";
     // 深色描边打底，压在深青绿地形上也能看清
     ctx.lineWidth = 2;
     ctx.strokeStyle = "rgba(4,22,20,.9)";
     ctx.lineJoin = "round";
     ctx.strokeText(name, x + 2.8, y);
-    ctx.beginPath(); ctx.arc(x, y, major ? 1.8 : 1.4, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(x, y, 1.5, 0, Math.PI * 2); ctx.fill();
     ctx.fillText(name, x + 2.8, y);
   }
   ctx.restore();
