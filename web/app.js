@@ -114,6 +114,7 @@ function drawLine(points, closeLoop) {
 
 function drawMap() {
   if (!camera.width || !camera.height) return;
+  clampCamera();
   const { width, height } = camera;
   mapStage.classList.toggle("is-zoomed", camera.zoom > 1);
   ctx.fillStyle = "#0c2426";
@@ -454,14 +455,62 @@ function visibleReferenceCities() {
   });
 }
 
+/* 线路末端站点（度=1 的站点）里，属于「线路画到但没有城市标记」的末端：
+ * 城市层只给 17 个最近城市做了城市标记，其余线端（如 三门峡南、襄阳东、周口东、
+ * 潍坊北…）就会变成没有名字的空线头。这里把每条线路的末端站都补上站点式标记，
+ * 让「铁路线画到哪里，末端就标到哪里」。 */
+function lineEndStations() {
+  const res = state.data;
+  if (!res || !res.segments || !res.edgeStations) return [];
+  const deg = new Map();
+  for (const [a, b] of res.segments) {
+    deg.set(a, (deg.get(a) || 0) + 1);
+    deg.set(b, (deg.get(b) || 0) + 1);
+  }
+  const names = res.stationNames || {};
+  const cityOf = res.stationCity || {};
+  const cityById = new Map((res.cities || []).map((c) => [c.id, c]));
+  const edge = res.edgeStations || {};
+  const out = [];
+  for (const [sid, d] of deg) {
+    if (d !== 1) continue;
+    if (!names[sid] || !edge[sid]) continue;
+    const c = cityById.get(cityOf[sid]);
+    out.push({
+      sid,
+      name: names[sid],
+      coords: edge[sid],
+      cityId: cityOf[sid],
+      cityName: c ? c.name : "",
+      fastest: c ? c.fastest : null,
+      dest: sid,
+    });
+  }
+  return out;
+}
+
 /* 线路末端「最远到达」标记：复用放大后站点标记的 HTML 胶囊（.map-pin 彩色圆点 +
  * .pin-caption 深色胶囊名称+时长），由 drawMarkers 统一创建并画在线路/站点之上，
  * 点击直接打开该城市直达车次（与站点标记同一套交互）。 */
 function terminalMarkers() {
-  return visibleReferenceCities().map((f) => {
+  const seen = new Set();
+  const out = [];
+  const push = (f) => {
+    if (!f || !f.coords || seen.has(f.sid)) return;
+    seen.add(f.sid);
     const item = { id: f.dest, name: f.name, fastest: f.fastest, coords: f.coords, _terminal: true };
-    return makeMarker(item, false);
-  }).filter((m) => m.x >= 8 && m.x <= camera.width - 8 && m.y >= 8 && m.y <= camera.height - 8);
+    out.push(makeMarker(item, false));
+  };
+  // 1) 最远两档到达城市（襄阳/临汾/武汉…）
+  for (const f of visibleReferenceCities()) push(f);
+  // 2) 其余每条线路末端站点（三门峡南、襄阳东、周口东、潍坊北、开封北…）
+  const shown = new Set(currentMapItems().map((x) => x.city || x.id));
+  if (state.origin.city) shown.add(state.origin.city);
+  for (const f of lineEndStations()) {
+    if (f.cityId && shown.has(f.cityId)) continue;   // 已有城市标记的末端不重复
+    push(f);
+  }
+  return out.filter((m) => m.x >= 8 && m.x <= camera.width - 8 && m.y >= 8 && m.y <= camera.height - 8);
 }
 
 /* ---------------- markers ---------------- */
@@ -775,6 +824,26 @@ function resizeMap() {
   drawMap();
 }
 
+/* 相机可移动的最大范围：放大到 z 时，地图内容比视口大 z 倍，最多只能把边
+ * 对齐到视口边缘，也就是 |camera.x| <= width*(z-1)/2、|camera.y| <= height*(z-1)/2。
+ * 超过就会出现「视野外的空白」，这里统一夹住（拖动、缩放、代码设置都走这里）。 */
+function clampCamera() {
+  if (camera.zoom <= 1) { camera.x = 0; camera.y = 0; return; }
+  const [w, s, e, n] = viewBounds();
+  const scale = fitScale() * camera.zoom;
+  const cx = (w + e) / 2, cy = (n + s) / 2;
+  // 视野内地图（地形底图）在 camera.x/y = 0 时的屏幕矩形
+  const left0 = camera.width / 2 + (w - cx) * scale;
+  const right0 = camera.width / 2 + (e - cx) * scale;
+  const top0 = camera.height / 2 + (cy - n) * scale * 1.26;
+  const bottom0 = camera.height / 2 + (cy - s) * scale * 1.26;
+  // 平移 x ∈ [W - right0, -left0]：左右都不允许拖出底图；若底图比视口小（不会发生），则居中
+  const minX = camera.width - right0, maxX = -left0;
+  const minY = camera.height - bottom0, maxY = -top0;
+  camera.x = minX <= maxX ? Math.max(minX, Math.min(maxX, camera.x)) : (minX + maxX) / 2;
+  camera.y = minY <= maxY ? Math.max(minY, Math.min(maxY, camera.y)) : (minY + maxY) / 2;
+}
+
 function zoomMap(multiplier, px = camera.width / 2, py = camera.height / 2) {
   const before = camera.zoom;
   camera.zoom = Math.max(1, Math.min(8, camera.zoom * multiplier));
@@ -782,6 +851,7 @@ function zoomMap(multiplier, px = camera.width / 2, py = camera.height / 2) {
   const k = camera.zoom / before;
   camera.x = (camera.x + camera.width / 2 - px) * k - camera.width / 2 + px;
   camera.y = (camera.y + camera.height / 2 - py) * k - camera.height / 2 + py;
+  clampCamera();
   drawMap();
 }
 
@@ -1069,10 +1139,7 @@ $("zoom-in").addEventListener("click", () => {
       const [tx, ty] = project([116.15, 38.75]);
       camera.x -= (tx - camera.width / 2) * 0.55;
       camera.y -= (ty - camera.height / 2) * 0.55;
-      // clamp so we never show empty outside the view bounds
-      const maxX = camera.width * camera.zoom * 0.5, maxY = camera.height * camera.zoom * 0.5;
-      camera.x = Math.max(-maxX, Math.min(maxX, camera.x));
-      camera.y = Math.max(-maxY, Math.min(maxY, camera.y));
+      clampCamera();
       drawMap();
     }
     return;
@@ -1085,17 +1152,25 @@ $("map-reset").addEventListener("click", () => { camera.zoom = 1; camera.x = 0; 
 let drag;
 mapStage.addEventListener("pointerdown", (e) => {
   if (e.target !== canvas || e.button !== 0) return;
-  drag = { id: e.pointerId, x: e.clientX, y: e.clientY, ox: camera.x, oy: camera.y };
-  canvas.setPointerCapture(e.pointerId);
+  drag = { id: e.pointerId, x: e.clientX, y: e.clientY, ox: camera.x, oy: camera.y, moved: false };
+  try { canvas.setPointerCapture(e.pointerId); } catch {}
   mapStage.classList.add("dragging");
 });
 mapStage.addEventListener("pointermove", (e) => {
   if (!drag || drag.id !== e.pointerId) return;
-  camera.x = Math.max(-camera.width * camera.zoom, Math.min(camera.width * camera.zoom, drag.ox + e.clientX - drag.x));
-  camera.y = Math.max(-camera.height * camera.zoom, Math.min(camera.height * camera.zoom, drag.oy + e.clientY - drag.y));
+  camera.x = drag.ox + e.clientX - drag.x;
+  camera.y = drag.oy + e.clientY - drag.y;
+  clampCamera();
   drawMap();
 });
 for (const ev of ["pointerup", "pointercancel", "lostpointercapture"]) canvas.addEventListener(ev, () => { drag = undefined; mapStage.classList.remove("dragging"); });
+// 滚轮缩放（以鼠标为中心，同样受最大视野边距限制）
+canvas.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const r = canvas.getBoundingClientRect();
+  const px = e.clientX - r.left, py = e.clientY - r.top;
+  zoomMap(e.deltaY < 0 ? 1.12 : 1 / 1.12, px, py);
+}, { passive: false });
 new ResizeObserver(resizeMap).observe(mapStage);
 
 /* ---------------- boot ---------------- */
