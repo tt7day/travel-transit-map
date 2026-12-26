@@ -417,91 +417,85 @@ function originCoords() {
   return back ? back.coords : null;
 }
 
-/* ---------------- reference cities ---------------- */
-/* 参考城市 = 高铁线画到的城市：底图 edgeStations 里每个站都属于某个城市
- * （stationCity 映射），城市中心取该城市在底图上的站点坐标（而不是 geo 里的
- * 行政区中心）。首屏城市层只展示这 41 个城市中被裁剪掉的那些（如 武汉、襄阳、
- * 潍坊、枣庄、周口…），这样「铁路线画到哪里，城市名字就跟到哪里」。 */
-function onLineCities() {
+/* 交通线末端的最远到达城市：城市层只把「最远」与「倒数第二远」的到达城市
+ * （按最快直达车程排，如 襄阳 179′、武汉/临汾 174′）贴在线路末端，让首屏就知道
+ * 最远能到哪里；其余线路上城市不标，避免满屏字。 */
+function farthestEndCities() {
   const res = state.data;
-  if (!res || !res.edgeStations) return [];
-  const cityOf = res.stationCity || {};
-  const names = res.stationNames || {};
-  const groups = new Map(); // cityId -> { id, name, stations: [{sid,name,coords}] }
-  for (const [sid, coords] of Object.entries(res.edgeStations)) {
-    if (!coords) continue;
-    const cid = cityOf[sid];
-    if (!cid) continue;
-    const nm = names[sid] || "";
-    if (!nm) continue;
-    if (!groups.has(cid)) groups.set(cid, { id: cid, name: "", stations: [] });
-    const g = groups.get(cid);
-    g.stations.push({ sid, name: nm, coords });
-  }
+  if (!res || !res.cities || !res.cities.length) return [];
+  const cities = res.cities.slice().sort((a, b) => (b.fastest || 0) - (a.fastest || 0) || String(a.name).localeCompare(String(b.name)));
+  if (!cities.length) return [];
+  // 最远（耗时最长）一个 + 倒数第二远一个；次远时间并列时都算（如 临汾/武汉同为 174′）
+  const top = cities[0];
+  const secondTime = cities.find((c) => c !== top).fastest || 0;
+  const picked = [top, ...cities.filter((c) => c !== top && (c.fastest || 0) === secondTime)];
+  const byName = new Map((state.geo && state.geo.cities || []).map((c) => [c.name, c]));
+  const edge = res.edgeStations || {};
   const out = [];
-  const geoById = new Map((state.geo && state.geo.cities || []).map((c) => [c.id, c]));
-  for (const g of groups.values()) {
-    const geo = geoById.get(g.id);
-    // 城市名优先用行政区名（洛阳龙门→洛阳）；没有区划记录时退回站点名去后缀
-    // （青州市北→青州市→青州）
-    const base = g.stations[0].name.replace(/站$/, "").replace(/(?:航空港|机场)$/, "").replace(/[东西南北]$/, "").replace(/市$/, "");
-    g.name = (geo && geo.name) || base || g.stations[0].name;
-    // 代表点：优先与城市名同名的站（武汉→武汉），其次名字以城市名开头的站（潍坊北），再次首个站
-    const rep = g.stations.find((x) => x.name === g.name)
-      || g.stations.find((x) => x.name === base)
-      || g.stations.find((x) => x.name.startsWith(g.name) || x.name.startsWith(base))
-      || g.stations[0];
-    g.coords = rep.coords;
-    out.push({ id: g.id, name: g.name, coords: g.coords, sid: rep.sid });
+  for (const c of picked) {
+    // 末端站：该城市在底图/到达站里的站（优先在线路上的站）
+    const sts = (c.stations || []).map((s) => {
+      const full = (res.stations || []).find((x) => x.id === s.id);
+      return { id: s.id, name: s.name, coords: (full && full.coords) || edge[s.id] || (byName.get(c.name) || {}).coords };
+    }).filter((s) => s.coords);
+    if (!sts.length) continue;
+    const rep = sts.find((s) => s.name === c.name) || sts[0];
+    out.push({ id: c.id, name: c.name, fastest: c.fastest, coords: rep.coords, sid: rep.id, station: rep.name });
   }
   return out;
 }
 
-function referenceCities() {
-  // 只保留「高铁线画到的城市」：它们不在首屏的城市标记里（城市层只取前 17 个，
-  // 或车站层没显示到这个城市主站），需要单独标名字。
-  const items = currentMapItems();
-  const have = new Set(items.map((x) => x.city || x.id));
-  if (state.origin.city) have.add(state.origin.city);
-  if (state.origin.station) have.add(state.origin.station);
-  return onLineCities().filter((c) => !have.has(c.id) && c.coords);
-}
-
 function visibleReferenceCities() {
-  return referenceCities().filter(({ coords: [lon, lat] }) => {
+  // 城市层：只保留交通线末端的最远两档到达城市（只要在视野内）
+  return farthestEndCities().filter(({ coords: [lon, lat] }) => {
     const [x, y] = project([lon, lat]);
     return x >= 5 && x <= camera.width - 5 && y >= 5 && y <= camera.height - 5;
   });
 }
 
 function drawReferenceCities() {
-  // 参考城市只在城市层（首屏，zoom < stationLayerZoom）显示：高铁线画到但首屏
-  // 没做城市标记的那些城市（如 武汉/襄阳/潍坊/枣庄/周口/洛阳…），淡色地名 + 小圆点，
-  // 让「线画到哪儿，城市名就到哪儿」；进入车站层后由站点名接管，不再显示避免干扰。
+  // 只在线路最末端标「最远到达」：城市层（首屏，zoom < stationLayerZoom）显示，
+  // 进入车站层后由站点名接管。
   if (camera.zoom >= stationLayerZoom) return;
   ctx.save();
-  ctx.font = camera.width < 480 ? "500 5px sans-serif" : "500 6.5px sans-serif";
   ctx.textBaseline = "middle";
   ctx.textAlign = "left";
-  const drawn = [];
-  const pad = 3;
-  for (const { name, coords: [lon, lat] } of visibleReferenceCities()) {
+  for (const { name, fastest, coords: [lon, lat] } of visibleReferenceCities()) {
     const [x, y] = project([lon, lat]);
     if (x < 6 || x > camera.width - 6 || y < 6 || y > camera.height - 6) continue;
-    const w = ctx.measureText(name).width;
-    const box = [x + 2 - 1, y - pad - 1, x + 2 + w + 1, y + pad + 1];
-    // 简单避让：压在已画出的标签上就跳过（保证地名都能看清）
-    if (drawn.some((b) => box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1])) continue;
-    drawn.push(box);
-    ctx.globalAlpha = 0.8;
-    ctx.fillStyle = "#dfece7";
-    // 深色描边打底，压在深青绿地形上也能看清
-    ctx.lineWidth = 2;
-    ctx.strokeStyle = "rgba(4,22,20,.9)";
-    ctx.lineJoin = "round";
-    ctx.strokeText(name, x + 2.8, y);
-    ctx.beginPath(); ctx.arc(x, y, 1.5, 0, Math.PI * 2); ctx.fill();
-    ctx.fillText(name, x + 2.8, y);
+    // 深色胶囊 + 亮字 + 时长，比普通城市标签更醒目，标明「线路最远到这里」
+    ctx.font = camera.width < 480 ? "700 9px sans-serif" : "700 10.5px sans-serif";
+    const nameW = ctx.measureText(name).width;
+    ctx.font = "600 8px sans-serif";
+    const durW = fastest != null ? ctx.measureText(fastest + "′").width : 0;
+    const innerW = nameW + (durW ? 3 + durW : 0);
+    const h = 17, bx = x + 6, by = y - h / 2, r = 4;
+    const bw = innerW + 12;
+    ctx.beginPath();
+    ctx.moveTo(bx + r, by);
+    ctx.arcTo(bx + bw, by, bx + bw, by + h, r);
+    ctx.arcTo(bx + bw, by + h, bx, by + h, r);
+    ctx.arcTo(bx, by + h, bx, by, r);
+    ctx.arcTo(bx, by, bx + bw, by, r);
+    ctx.closePath();
+    ctx.fillStyle = "rgba(7,26,25,.93)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(164,232,213,.55)";
+    ctx.lineWidth = 0.9;
+    ctx.stroke();
+    // 端点圆点（亮黄，标示线路最远到达点）
+    ctx.beginPath(); ctx.arc(x, y, 2.8, 0, Math.PI * 2);
+    ctx.fillStyle = "#f6f1c8"; ctx.fill();
+    ctx.strokeStyle = "rgba(4,24,22,.9)"; ctx.lineWidth = 0.9; ctx.stroke();
+    ctx.textAlign = "left";
+    ctx.font = camera.width < 480 ? "700 9px sans-serif" : "700 10.5px sans-serif";
+    ctx.fillStyle = "#f4fcfa";
+    ctx.fillText(name, bx + 5, y + 0.5);
+    if (fastest != null) {
+      ctx.font = "600 8px sans-serif";
+      ctx.fillStyle = "rgba(226,243,233,.85)";
+      ctx.fillText(fastest + "′", bx + 5 + nameW + 3, y + 0.8);
+    }
   }
   ctx.restore();
 }
