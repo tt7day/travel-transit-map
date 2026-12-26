@@ -281,7 +281,9 @@ function drawNetworkStations(width, height) {
     if (!nm || !/[\u4e00-\u9fff]/.test(nm)) continue;
     // 城市按一个点算：被归并到代表站的站点（淄博北/天津西…）不再单独显示站名
     if (res.collapsed && res.collapsed[sid]) continue;
-    if (res.hidden && res.hidden.includes(sid)) continue;
+    // 圈外途经站（线路中段，如 邓州东/孝感北/章丘北）在车站层与较大缩放时隐藏，
+    // 放到最大（>= countyLayerZoom）时全部显示出来，这样最远端的途经站也能看到站名。
+    if (camera.zoom < countyLayerZoom && res.hidden && res.hidden.includes(sid)) continue;
     // 已经由 HTML 站标（深色胶囊 + 引线）显示的站，不再在画布上重复画一遍文字胶囊
     if (dest.has(sid)) continue;
     // 分级显示：车站层只标城市级主站（站名=城市名）；县级/次级站（东/西/南/北/机场等）
@@ -300,7 +302,7 @@ function drawNetworkStations(width, height) {
   }
   tiers.sort((a, b) => (a.major === b.major ? a.name.length - b.name.length : a.major ? -1 : 1));
   // progressive reveal: only pin (dest) stations get text chips; backbone stations get dots only
-  const limit = 0;
+  const limit = camera.zoom >= countyLayerZoom ? Infinity : 0;
   const placed = [];
   const segs = railSegments();
   state.stationLabelBoxes = [];
