@@ -262,8 +262,13 @@ function drawRailLines(width, height) {
 function drawNetworkStations(width, height) {
   const res = state.data;
   if (!res || !res.edgeStations) return;
+  // 画布站名覆盖：底图边站(edgeStations) + 全部到达站(stations)，这样没有底图边
+  // 的到达站（石家庄东/衡水南/邢台/保定/郑州东/太原/邯郸/北京/天津西/济南东…）
+  // 在车站层和最大缩放也有站名，不会只剩一个点没名字。
   const coords = Object.assign({}, state.stationCoords || {}, res.edgeStations || {});
-  const names = state.labelStations || {};
+  for (const st1 of (res.stations || [])) if (st1.coords && !coords[st1.id]) coords[st1.id] = st1.coords;
+  let names = Object.assign({}, state.labelStations || {});
+  for (const st1 of (res.stations || [])) if (st1.name && !names[st1.id]) names[st1.id] = [st1.name];
   const dest = new Set((res.stations || []).map((s) => s.id));
   const origin = state.origin.station;
   // skip stations that already carry an HTML destination caption (they show the
@@ -284,25 +289,28 @@ function drawNetworkStations(width, height) {
     // 圈外途经站（线路中段，如 邓州东/孝感北/章丘北）在车站层与较大缩放时隐藏，
     // 放到最大（>= countyLayerZoom）时全部显示出来，这样最远端的途经站也能看到站名。
     if (camera.zoom < countyLayerZoom && res.hidden && res.hidden.includes(sid)) continue;
-    // 已经由 HTML 站标（深色胶囊 + 引线）显示的站，不再在画布上重复画一遍文字胶囊
-    if (dest.has(sid)) continue;
+    // 已经由 HTML 站标（深色胶囊 + 引线）显示的站（captionIds），不再在画布上重复；
+    // 其余到达站在车站层/最大缩放照常画站名。
+    // 线路末端站（度=1）无论时长/城市级别，在车站层也要标出名字，避免线头没名字
+    // （三门峡南、长治东、原平西、襄阳东…）
     // 分级显示：车站层只标城市级主站（站名=城市名）；县级/次级站（东/西/南/北/机场等）
     // 只在最大缩放（>=4）时标注，避免中层级被小站名挤满。
-    // 车站层只保留「城市名对应主站」（站名=城市名）与关键验收站（霸州西/胜芳/定州东/白洋淀/平遥古城），
-    // 其余次级站（东/西/南/北/机场等）只在最大缩放（>=4）展开。
-    if (camera.zoom < countyLayerZoom) {
+    // 例外：线路末端站（度=1，如 三门峡南/长治东/原平西/襄阳东）在车站层也标名字，
+    // 避免「线画到了、站名没有」的空线头。
+    if (camera.zoom < countyLayerZoom && !isLineEnd(sid)) {
       const stCity = (res.stationCity || {})[sid] || "";
       const cityName = (state.data.cities || []).find((c) => c.id === stCity);
       const cname = cityName ? cityName.name : "";
       const stObj = (res.stations || []).find((s) => s.id === sid);
-      const ok = isCityLevelStation(nm, cname) || (stObj && (stObj.fastest <= 60 || (stObj.count || 0) >= 6));
+      const ok = isCityLevelStation(nm, cname) || dest.has(sid) || (stObj && (stObj.fastest <= 60 || (stObj.count || 0) >= 6));
       if (!ok) continue;
     }
-    tiers.push({ sid, name: nm, coords: coords[sid], major: dest.has(sid) });
+    tiers.push({ sid, name: nm, coords: coords[sid], major: dest.has(sid) || isLineEnd(sid) });
   }
   tiers.sort((a, b) => (a.major === b.major ? a.name.length - b.name.length : a.major ? -1 : 1));
-  // progressive reveal: only pin (dest) stations get text chips; backbone stations get dots only
-  const limit = camera.zoom >= countyLayerZoom ? Infinity : 0;
+  // progressive reveal: 城市层以上（车站层）就显示画布站名，线路末端站优先；
+  // 最大缩放显示全部（含县级/次级站）。
+  const limit = camera.zoom >= stationLayerZoom ? Infinity : 0;
   const placed = [];
   const segs = railSegments();
   state.stationLabelBoxes = [];
@@ -454,6 +462,25 @@ function visibleReferenceCities() {
     return x >= 5 && x <= camera.width - 5 && y >= 5 && y <= camera.height - 5;
   });
 }
+
+/* 线路末端站（线段度=1）判定：车站层也标名字用。按当前线路分段缓存。 */
+let _lineEndCache = { key: "", set: new Set() };
+function lineEndSet() {
+  const res = state.data;
+  if (!res || !res.segments) return _lineEndCache.set;
+  const key = res.__lineEndKey || (res.__lineEndKey = (res.segments.length + "|" + (res.origin && res.origin.station ? res.origin.station : "")));
+  if (_lineEndCache.key === key) return _lineEndCache.set;
+  const deg = new Map();
+  for (const [a, b] of res.segments) {
+    deg.set(a, (deg.get(a) || 0) + 1);
+    deg.set(b, (deg.get(b) || 0) + 1);
+  }
+  const set = new Set();
+  for (const [sid, d] of deg) if (d === 1) set.add(sid);
+  _lineEndCache = { key, set };
+  return set;
+}
+function isLineEnd(sid) { return lineEndSet().has(sid); }
 
 /* 线路末端站点（度=1 的站点）里，属于「线路画到但没有城市标记」的末端：
  * 城市层只给 17 个最近城市做了城市标记，其余线端（如 三门峡南、襄阳东、周口东、
@@ -683,7 +710,6 @@ function drawMarkers() {
     for (const tm of terminalMarkers()) points.push(tm);
   }
   markers.replaceChildren(...points.map((p) => p.el));
-  state.captionedIds = new Set(points.filter((p) => !p.isOrigin && p.el.dataset.destination).map((p) => p.el.dataset.destination));
   // 每个 pin 的圆点占位单独标记，供标签判断时排除「自己的圆点」
   for (const p of points) {
     p.labelWidth = p.caption.offsetWidth;
@@ -769,6 +795,8 @@ function drawMarkers() {
     p.caption.remove(); p.el.classList.add("simple");
   }
   ctx.restore();
+  // 记录真正显示了 HTML 站名胶囊的站点（simple 的不算），供画布站名补位用
+  state.captionedIds = new Set(points.filter((p) => !p.isOrigin && p.el.dataset.destination && !p.el.classList.contains("simple")).map((p) => p.el.dataset.destination));
 }
 
 function placeLabel(x, y, w, h, occupied, segs, forcedGap) {
