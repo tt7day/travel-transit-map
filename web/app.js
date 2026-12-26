@@ -174,7 +174,7 @@ function drawRailLines(width, height) {
 function drawNetworkStations(width, height) {
   const res = state.data;
   if (!res || !res.edgeStations) return;
-  const coords = state.stationCoords || {};
+  const coords = Object.assign({}, state.stationCoords || {}, res.edgeStations || {});
   const names = state.labelStations || {};
   const dest = new Set((res.stations || []).map((s) => s.id));
   const origin = state.origin.station;
@@ -188,11 +188,16 @@ function drawNetworkStations(width, height) {
     const nm = names[sid] ? names[sid][0] : "";
     // only meaningful station names (skip codes such as "SMV" that have no Chinese name)
     if (!nm || !/[\u4e00-\u9fff]/.test(nm)) continue;
+    // 城市按一个点算：被归并到代表站的站点（淄博北/天津西…）不再单独显示站名
+    if (res.collapsed && res.collapsed[sid]) continue;
+    if (res.hidden && res.hidden.includes(sid)) continue;
+    // 同城同名的站名只显示代表站（淄博 而非 淄博北/青州市北/青州市…）
+    if (sameNameStation(nm) && !isRepName(nm)) continue;
     tiers.push({ sid, name: nm, coords: coords[sid], major: dest.has(sid) });
   }
   tiers.sort((a, b) => (a.major === b.major ? a.name.length - b.name.length : a.major ? -1 : 1));
   // progressive reveal: 城市层 show only major destination stations, 车站层 half, 继续放大 all
-  const limit = camera.zoom >= 3 ? tiers.length : camera.zoom >= stationLayerZoom ? Math.min(tiers.length, 70) : Math.min(tiers.length, 26);
+  const limit = camera.zoom >= 3 ? tiers.length : camera.zoom >= stationLayerZoom ? Math.min(tiers.length, 80) : Math.min(tiers.length, 26);
   const placed = [];
   const segs = railSegments();
   state.stationLabelBoxes = [];
@@ -313,6 +318,44 @@ function currentMapItems() {
 
 function boxOverlap(a, b) { return a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]; }
 
+/* 城市按一个点算：同一站名（淄博/淄博北、天津/天津西…）在地图上只画一个点，
+ * 取最快的一个作为代表（显示「城市名 最快时长」，点击可看同城全部车站）。 */
+function buildMapMarkers(items) {
+  const groups = new Map();
+  for (const it of items) {
+    if (it.stations) { // city-level item
+      if (!it.coords) continue;
+      const k = "C|" + it.name;
+      const cur = groups.get(k);
+      if (!cur || (it.fastest || 0) < (cur.fastest || 0)) groups.set(k, it);
+      continue;
+    }
+    if (!it.coords) continue;
+    const k = "S|" + (it.city || "") + "|" + it.name;
+    const cur = groups.get(k);
+    if (!cur) { groups.set(k, it); continue; }
+    const edge = (state.data.edgeStations || {});
+    const aEdge = !!edge[it.id], bEdge = !!edge[cur.id];
+    const better = (it.fastest || 0) < (cur.fastest || 0) || ((it.fastest || 0) === (cur.fastest || 0) && aEdge && !bEdge);
+    if (better) groups.set(k, it);
+  }
+  return Array.from(groups.values());
+}
+
+
+/* 同城同名的站名（淄博/淄博北、青州市/青州市北、天津/天津西/天津南…）在地图上
+ * 只显示代表站名：去后缀后同名的站点只保留一个（优先不带方位后缀的）。 */
+function baseCityName(nm) {
+  return String(nm || "").replace(/站$/, "").replace(/(?:航空港|机场)$/, "").replace(/[东西南北]$/, "");
+}
+function sameNameStation() { return true; }
+function isRepName(nm) {
+  const b = baseCityName(nm);
+  if (!b) return true;
+  // representative when the name equals its base (no 东/西/南/北 suffix) and not a 机场/航空港
+  return nm === b;
+}
+
 function makeMarker(item, isOrigin) {
   const el = document.createElement("button");
   el.type = "button";
@@ -351,7 +394,7 @@ function drawMarkers() {
     const o = makeMarker({ id: "__origin", name: state.origin.name, fastest: 0 }, true);
     if (o.x >= 8 && o.x <= width - 8 && o.y >= 8 && o.y <= height - 8) points.push(o);
   }
-  for (const item of items) {
+  for (const item of buildMapMarkers(items)) {
     if (!item.coords) continue;
     const m = makeMarker(item, false);
     if (m.x >= 8 && m.x <= width - 8 && m.y >= 8 && m.y <= height - 8) points.push(m);
@@ -504,7 +547,7 @@ async function reload() {
     state.labelStations = state.labelStations || {};
     state.stationCity = state.stationCity || {};
     for (const [sid, coords] of Object.entries(res.edgeStations || {})) {
-      if (!state.stationCoords[sid]) state.stationCoords[sid] = coords;
+      state.stationCoords[sid] = coords;
     }
     for (const [sid, name] of Object.entries(res.stationNames || {})) state.labelStations[sid] = [name];
     for (const [sid, cid] of Object.entries(res.stationCity || {})) state.stationCity[sid] = cid;

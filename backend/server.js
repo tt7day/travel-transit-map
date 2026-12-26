@@ -199,6 +199,53 @@ function networkLines(snapshot, originStop) {
   const allowed = new Set();
   for (const sid of reachable) if (sid === originStop || nameOf(sid)) allowed.add(sid);
 
+  // ---- 城市按一个点算：同一城市、同一主名的多座车站（淄博/淄博北、青州市/青州市北、
+  // 天津/天津西/天津南、太原/太原南、滨海/滨海西/滨海北 等）只保留代表站点，
+  // 其余同名站点的轨道直接接到代表站上。不同名站（石家庄/石家庄东/藁城南/正定机场）各算一个点。
+  const baseNameOf = (nm) => String(nm || "")
+    .replace(/站$/, "")
+    .replace(/(?:航空港|机场)$/, "")
+    .replace(/[东西南北]$/, "");
+  const stationCityId = snapshot.station_city || {};
+  const cityKeyOf = (sid) => {
+    const nm = nameOf(sid);
+    const base = baseNameOf(nm);
+    const cid = stationCityId[sid] || "";
+    return cid && base ? cid + "|" + base : "";
+  };
+  // choose representative per (city, base name) among allowed / hs stations
+  const repOfKey = new Map();
+  const rank = (sid) => {
+    const nm = nameOf(sid);
+    // exact name without suffix (淄博 > 淄博北), then shorter name, then origin
+    let r = nm.endsWith("东") || nm.endsWith("西") || nm.endsWith("南") || nm.endsWith("北") ? 1 : 0;
+    if (sid === originStop) r = -1;
+    return [r, nm.length, sid];
+  };
+  const hsSidSet = new Set();
+  for (const sid of allowed) if (RAIL_LINES.hsStations && RAIL_LINES.hsStations.has(sid)) hsSidSet.add(sid);
+  for (const sid of hsSidSet) {
+    const k = cityKeyOf(sid);
+    if (!k) continue;
+    const cur = repOfKey.get(k);
+    if (!cur) { repOfKey.set(k, sid); continue; }
+    const ra = rank(sid), rb = rank(cur);
+    if (ra[0] - rb[0] || ra[1] - rb[1] || (ra[2] < rb[2] ? -1 : 1) < 0) repOfKey.set(k, sid);
+  }
+  // origin itself is never collapsed into another station (keeps the departure
+  // point exactly where the user picked it)
+  if (originStop) { const ok = cityKeyOf(originStop); if (ok) repOfKey.set(ok, originStop); }
+  // map each station to its representative (itself if not in a same-name group)
+  const repIdOf = (sid) => {
+    if (sid === originStop) return sid;
+    const k = cityKeyOf(sid);
+    if (!k) return sid;
+    const r = repOfKey.get(k);
+    // only collapse stations that are genuinely members of this group (same city + base name)
+    return r && r !== sid ? r : sid;
+  };
+  // representative map is also needed by callers (frontend labels / results)
+
   // Adjacency of real consecutive stops on high-speed lines only.
   const hsAdj = new Map();
   for (const [name, seq] of Object.entries(RAIL_LINES.lines)) {
@@ -250,7 +297,10 @@ function networkLines(snapshot, originStop) {
     if (!isHS.test(name) && !isHSNamed.has(name)) continue;
     for (let i = 0; i < seq.length - 1; i++) {
       const a = seq[i], b = seq[i + 1];
-      if (allowed.has(a) && allowed.has(b)) addSeg(a, b);
+      if (allowed.has(a) && allowed.has(b)) {
+        // 同城同名的站点归并到代表站：淄博北/青州市北/天津/天津西 等直接接到代表站
+        addSeg(repIdOf(a), repIdOf(b));
+      }
     }
   }
   // Connect reachable stations that are not adjacent on the high-speed line
@@ -289,6 +339,7 @@ function networkLines(snapshot, originStop) {
     let added = 0;
     for (const sid of allowed) {
       if (sid === originStop) continue;
+      if (repIdOf(sid) !== sid) continue;
       const reachSet = reachFrom(sid);
       // nearest allowed station that is NOT in the same drawn component
       let bestPath = null;
@@ -297,7 +348,7 @@ function networkLines(snapshot, originStop) {
       while (q.length) {
         const path = q.shift();
         const cur = path[path.length - 1];
-        if (path.length > 1 && (allowed.has(cur) || cur === originStop) && !reachSet.has(cur)) { bestPath = path; break; }
+        if (path.length > 1 && (allowed.has(cur) || cur === originStop) && !reachSet.has(repIdOf(cur))) { bestPath = path; break; }
         for (const n of hsAdj.get(cur) || []) {
           if (seen.has(n)) continue;
           seen.add(n);
@@ -308,7 +359,7 @@ function networkLines(snapshot, originStop) {
       // only add the sections that lead into the other allowed station; do not
       // re-add already drawn sections
       for (let i = 0; i < bestPath.length - 1; i++) {
-        if (addSeg(bestPath[i], bestPath[i + 1])) added++;
+        if (addSeg(repIdOf(bestPath[i]), repIdOf(bestPath[i + 1]))) added++;
       }
     }
     if (!added) break;
@@ -329,6 +380,20 @@ function networkLines(snapshot, originStop) {
     if (nm) names[sid] = nm;
     cityOf[sid] = snapshot.station_city[sid] || "";
   }
+  // only stations that actually ended up on the drawn network get collapsed
+  const collapsed = {};
+  for (const sid of alive) {
+    if (sid === originStop) continue;
+    const r = repIdOf(sid);
+    if (r && r !== sid && alive.has(r) && names[r]) collapsed[sid] = r;
+  }
+  // 折中补线画上来的、不在 3 小时圈内的站点（如淄博北、临淄北、青州市）不进入
+  // 站名表：地图上只保留可达站 + 代表站，避免出现圈外站名的文字。
+  // 同时不对齐这些站名（它们不发言），并给前端一份隐藏名单。
+  const hidden = [];
+  for (const sid of alive) {
+    if (!reachable.has(sid) && sid !== originStop) hidden.push(sid);
+  }
   for (const sid of Object.keys(coords)) if (!alive.has(sid)) delete coords[sid];
   const lines = [];
   // one polyline per HS line cropped to its kept sections: split a line into
@@ -340,10 +405,10 @@ function networkLines(snapshot, originStop) {
     if (!isHS.test(name) && !isHSNamed.has(name)) continue;
     let run = [];
     for (let i = 0; i < seq.length; i++) {
-      const sid = seq[i];
-      const prev = seq[i - 1];
+      const sid = repIdOf(seq[i]);
+      const prev = i > 0 ? repIdOf(seq[i - 1]) : null;
       if (run.length && prev && drawnSegs.has(segKey(prev, sid))) {
-        run.push(sid);
+        if (run[run.length - 1] !== sid) run.push(sid);
       } else {
         if (run.length >= 2) lines.push(run);
         run = alive.has(sid) ? [sid] : [];
@@ -351,7 +416,7 @@ function networkLines(snapshot, originStop) {
     }
     if (run.length >= 2) lines.push(run);
   }
-  const result = { lines, segments, coords, names, cityOf };
+  const result = { lines, segments, coords, names, cityOf, collapsed, hidden };
   lineCache.set(cacheKey, result);
   if (lineCache.size > 40) lineCache.delete(lineCache.keys().next().value);
   return result;
@@ -389,6 +454,8 @@ function respondOrigin(snapshot, geo, cityId, station, opt) {
     edgeStations,
     stationNames: net.names,
     stationCity: net.cityOf,
+    collapsed: net.collapsed || {},
+    hidden: net.hidden || [],
     result: view.map((x) => x.id),
   };
 }
