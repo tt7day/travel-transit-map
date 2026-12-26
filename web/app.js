@@ -161,7 +161,6 @@ function drawMap() {
       ctx.stroke();
     }
   }
-  drawReferenceCities();
   drawRailLines(width, height);
   drawNetworkStations(width, height);
   drawMarkers();
@@ -455,59 +454,14 @@ function visibleReferenceCities() {
   });
 }
 
-function drawReferenceCities() {
-  // 只在线路最末端标「最远到达」：城市层（首屏，zoom < stationLayerZoom）显示，
-  // 进入车站层后由站点名接管。样式与站点标记一致（彩色圆点 + 深色胶囊名称+时长），
-  // 点在线路末端所属站点上，并记录可点区域，点击可查看该城市直达车次。
-  if (camera.zoom >= stationLayerZoom) return;
-  ctx.save();
-  ctx.textBaseline = "middle";
-  ctx.textAlign = "left";
-  state.terminalHitBoxes = [];
-  for (const f of visibleReferenceCities()) {
-    const [x, y] = project(f.coords);
-    if (x < 6 || x > camera.width - 6 || y < 6 || y > camera.height - 6) continue;
-    const name = f.name, fastest = f.fastest;
-    // 与站点同风格：深色胶囊 + 亮字
-    ctx.font = camera.width < 480 ? "600 9px sans-serif" : "600 10px sans-serif";
-    const nameW = ctx.measureText(name).width;
-    ctx.font = "600 8px sans-serif";
-    const durW = fastest != null ? ctx.measureText(fastest + "′").width : 0;
-    const bw = nameW + (durW ? 3 + durW : 0) + 12;
-    const h = 16, bx = x + 7, by = y - h / 2, r = 4;
-    // 胶囊
-    ctx.beginPath();
-    ctx.moveTo(bx + r, by);
-    ctx.arcTo(bx + bw, by, bx + bw, by + h, r);
-    ctx.arcTo(bx + bw, by + h, bx, by + h, r);
-    ctx.arcTo(bx, by + h, bx, by, r);
-    ctx.arcTo(bx, by, bx + bw, by, r);
-    ctx.closePath();
-    ctx.fillStyle = "rgba(7,26,25,.92)";
-    ctx.fill();
-    ctx.strokeStyle = "rgba(164,232,213,.42)";
-    ctx.lineWidth = 0.8;
-    ctx.stroke();
-    // 站点式圆点：按最快时长着色（与站点标记同一套三档配色）
-    const band = fastest != null && fastest <= 60 ? "#7cebc7" : fastest != null && fastest <= 120 ? "#ffd47b" : "#f5a17d";
-    ctx.beginPath(); ctx.arc(x, y, 4.6, 0, Math.PI * 2);
-    ctx.fillStyle = band; ctx.fill();
-    ctx.strokeStyle = "rgba(4,24,22,.92)"; ctx.lineWidth = 1.2; ctx.stroke();
-    // 外圈
-    ctx.beginPath(); ctx.arc(x, y, 4.6, 0, Math.PI * 2);
-    ctx.strokeStyle = "rgba(224,245,229,.6)"; ctx.lineWidth = 0.8; ctx.stroke();
-    ctx.textAlign = "left";
-    ctx.font = camera.width < 480 ? "600 9px sans-serif" : "600 10px sans-serif";
-    ctx.fillStyle = "#eef8f3";
-    ctx.fillText(name, bx + 5, y + 0.4);
-    if (fastest != null) {
-      ctx.font = "600 8px sans-serif";
-      ctx.fillStyle = "rgba(226,243,233,.8)";
-      ctx.fillText(fastest + "′", bx + 5 + nameW + 3, y + 0.7);
-    }
-    state.terminalHitBoxes.push({ box: [x - 8, y - 9, bx + bw + 2, y + 9], dest: f.dest, station: f.sid });
-  }
-  ctx.restore();
+/* 线路末端「最远到达」标记：复用放大后站点标记的 HTML 胶囊（.map-pin 彩色圆点 +
+ * .pin-caption 深色胶囊名称+时长），由 drawMarkers 统一创建并画在线路/站点之上，
+ * 点击直接打开该城市直达车次（与站点标记同一套交互）。 */
+function terminalMarkers() {
+  return visibleReferenceCities().map((f) => {
+    const item = { id: f.dest, name: f.name, fastest: f.fastest, coords: f.coords, _terminal: true };
+    return makeMarker(item, false);
+  }).filter((m) => m.x >= 8 && m.x <= camera.width - 8 && m.y >= 8 && m.y <= camera.height - 8);
 }
 
 /* ---------------- markers ---------------- */
@@ -633,6 +587,7 @@ function makeMarker(item, isOrigin) {
     el.dataset.destination = item.id;
     if (!item.stations && item.name !== undefined) el.classList.add("station-pin");
     el.title = item.name + (item.cityName && item.cityName !== item.name ? "" : "") + " · 最快 " + fmtDuration(item.fastest);
+    if (item._terminal) el.classList.add("terminal-pin");
   } else {
     el.title = "回到起点全览 · " + (state.origin.stationName || "");
   }
@@ -673,6 +628,10 @@ function drawMarkers() {
     }
     const m = makeMarker(Object.assign({}, item, { coords }), false);
     if (m.x >= 8 && m.x <= width - 8 && m.y >= 8 && m.y <= height - 8) points.push(m);
+  }
+  // 城市层：在线路末端追加「最远到达」标记（与站点标记同款 HTML 胶囊，画在最上面）
+  if (camera.zoom < stationLayerZoom) {
+    for (const tm of terminalMarkers()) points.push(tm);
   }
   markers.replaceChildren(...points.map((p) => p.el));
   state.captionedIds = new Set(points.filter((p) => !p.isOrigin && p.el.dataset.destination).map((p) => p.el.dataset.destination));
@@ -748,6 +707,12 @@ function drawMarkers() {
   };
   // 近位（无引线） → 放不下退到 34–44px（很短引线） → 再不行就只留圆点
   for (const p of points) {
+    if (p.item && p.item._terminal) {
+      // 最远到达标记：标签固定贴在圆点右侧（与放大后站点胶囊同一位置关系），必显
+      const box = [p.x + 7, p.y - p.labelHeight / 2, p.x + 7 + p.labelWidth, p.y + p.labelHeight / 2];
+      showLabel(p, box);
+      continue;
+    }
     let box = tryPlace(p, nearRings);
     if (!box) box = tryPlace2(p, nearRings);
     if (!box) box = tryPlace(p, midRings);
@@ -1131,14 +1096,6 @@ mapStage.addEventListener("pointermove", (e) => {
   drawMap();
 });
 for (const ev of ["pointerup", "pointercancel", "lostpointercapture"]) canvas.addEventListener(ev, () => { drag = undefined; mapStage.classList.remove("dragging"); });
-// 城市层线路末端最远城市胶囊：点击查看该城市直达车次
-canvas.addEventListener("click", (e) => {
-  if (!state.terminalHitBoxes || !state.terminalHitBoxes.length) return;
-  const r = canvas.getBoundingClientRect();
-  const x = e.clientX - r.left, y = e.clientY - r.top;
-  const hit = state.terminalHitBoxes.find(({ box: [bx1, by1, bx2, by2] }) => x >= bx1 && x <= bx2 && y >= by1 && y <= by2);
-  if (hit) openDestination(hit.dest);
-});
 new ResizeObserver(resizeMap).observe(mapStage);
 
 /* ---------------- boot ---------------- */

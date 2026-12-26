@@ -251,3 +251,7 @@ dialog::backdrop{background:#092a25a3;backdrop-filter:blur(3px)}
 }
 .credits a{display:inline-block;margin:4px 10px 0 0}
 .dialog-inner .empty{color:#5b6f64}
+
+/* 线路末端最远到达标记：沿用站点标记样式，圆点稍亮以示终点 */
+.terminal-pin .dot{width:9px;height:9px;outline:1.5px solid #f2ffd7a0}
+.terminal-pin .pin-caption{font-size:11.5px}
