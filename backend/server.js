@@ -217,10 +217,14 @@ function networkLines(snapshot, originStop) {
   const repOfKey = new Map();
   const rank = (sid) => {
     const nm = nameOf(sid);
+    // 机场/航空港类车站不是城市主站：同城同名组里永远排在城区站之后（避免 郑州东 被
+    // 郑州航空港 顶掉、导致 开封北 接到航空港而不是郑州东）——必须放在第一位比较，
+    // 否则「无方位后缀」的航空港会在 r 上先赢。
+    const isAir = /(?:航空港|机场)/.test(nm) ? 1 : 0;
     // exact name without suffix (淄博 > 淄博北), then shorter name, then origin
     let r = nm.endsWith("东") || nm.endsWith("西") || nm.endsWith("南") || nm.endsWith("北") ? 1 : 0;
     if (sid === originStop) r = -1;
-    return [r, nm.length, sid];
+    return [isAir, r, nm.length, sid];
   };
   const hsSidSet = new Set();
   for (const sid of allowed) if (RAIL_LINES.hsStations && RAIL_LINES.hsStations.has(sid)) hsSidSet.add(sid);
@@ -230,7 +234,14 @@ function networkLines(snapshot, originStop) {
     const cur = repOfKey.get(k);
     if (!cur) { repOfKey.set(k, sid); continue; }
     const ra = rank(sid), rb = rank(cur);
-    if (ra[0] - rb[0] || ra[1] - rb[1] || (ra[2] < rb[2] ? -1 : 1) < 0) repOfKey.set(k, sid);
+    // 字典序比较：机场/航空港(isAir) → 方位后缀(r) → 名字长度 → sid
+    let better = false;
+    for (let i = 0; i < 4; i++) {
+      if (ra[i] === rb[i]) continue;
+      better = ra[i] < rb[i];
+      break;
+    }
+    if (better) repOfKey.set(k, sid);
   }
   // origin itself is never collapsed into another station (keeps the departure
   // point exactly where the user picked it)
