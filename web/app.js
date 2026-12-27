@@ -163,8 +163,10 @@ function drawMap() {
     }
   }
   drawRailLines(width, height);
-  drawNetworkStations(width, height);
+  // 先画 HTML 站标（决定哪些站名已有胶囊），再画兜底站名：只给没有胶囊的站补字，
+  // 这样同一帧里不会出现 HTML 胶囊 + 画布同名站名各一份。
   drawMarkers();
+  drawNetworkStations(width, height);
 }
 
 /* Fixed railway base map: one polyline per deduplicated track section
@@ -277,6 +279,8 @@ function drawNetworkStations(width, height) {
   // names from the station layer (after one click on 「+」).
   const captionIds = new Set();
   if (state.captionedIds) for (const id of state.captionedIds) captionIds.add(id);
+  // HTML 胶囊实际显示的名字（含合并城市点的城市名）：任何画布站名与之同名都不再重复画
+  const captionedNames = state.captionedNames || new Set();
   // 被「按城市合并」的 HTML 城市点覆盖的主城区站（同城市、站名基名==城市名，如 太原/太原南、晋中、邢台/邢台东）：
   // HTML 城市胶囊已经显示该城市，画布不再重复画站名。
   const captionedCityIds = new Set();
@@ -286,6 +290,8 @@ function drawNetworkStations(width, height) {
   for (const sid of Object.keys(coords)) {
     if (sid === origin || captionIds.has(sid)) continue;
     const nm = names[sid] ? names[sid][0] : "";
+    // HTML 胶囊已经显示了这个名字（站级或合并城市级）→ 画布不再重复画同名站名
+    if (nm && captionedNames.has(nm)) continue;
     // 被合并城市点覆盖的主城区站不再画重复站名（县级站如 高邑西/定州东 仍保留）
     {
       // 站所属城市：优先 stationCity；没有则按站名基名在已合并城市点里找（太原南 → 太原等）
@@ -848,7 +854,9 @@ function drawMarkers() {
   }
   ctx.restore();
   // 记录真正显示了 HTML 站名胶囊的站点（simple 的不算），供画布站名补位用
-  state.captionedIds = new Set(points.filter((p) => !p.isOrigin && p.el.dataset.destination && !p.el.classList.contains("simple")).map((p) => p.el.dataset.destination));
+  const captioned = points.filter((p) => !p.isOrigin && p.el.dataset.destination && !p.el.classList.contains("simple"));
+  state.captionedIds = new Set(captioned.map((p) => p.el.dataset.destination));
+  state.captionedNames = new Set(captioned.map((p) => p.item && p.item.name).filter(Boolean));
 }
 
 function placeLabel(x, y, w, h, occupied, segs, forcedGap) {
