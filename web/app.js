@@ -553,20 +553,54 @@ function isCityLevelItem(item) {
   if (item.stations) return true;                       // city-level item
   return isCityLevelStation(item.name, item.cityName);  // station item
 }
+/* 站名基名（去方位/机场后缀），用于判断「同城同站」：邢台东/邢台 → 邢台、安阳东/安阳 → 安阳。 */
+function stationBaseName(nm) {
+  return String(nm || "").replace(/站$/, "").replace(/(?:航空港|机场)$/, "").replace(/[东西南北]$/, "");
+}
+/* 同一城市的「主城区站」合并成一个城市点（取最快到达站）；
+ * 县级/次级站（站名基名 ≠ 城市名，如 高邑西、定州东、白洋淀）各自独立。 */
+function mergeCityStations(items) {
+  const groups = new Map(); // key -> { rep, stations: [] }
+  const out = [];
+  for (const it of items) {
+    if (it.stations) { out.push(it); continue; }
+    const cname = it.cityName || "";
+    const isMain = cname && stationBaseName(it.name) === stationBaseName(cname);
+    if (!isMain) { out.push(it); continue; }
+    const k = it.city || cname;
+    let g = groups.get(k);
+    if (!g) { g = { rep: it, stations: [it] }; groups.set(k, g); }
+    else {
+      g.stations.push(it);
+      if ((it.fastest || 0) < (g.rep.fastest || 0)) g.rep = it;
+    }
+  }
+  for (const g of groups.values()) {
+    // 城市点以「城市名」显示，坐标落在最快到达站上，点击看同城全部车站
+    const rep = g.rep;
+    out.push(Object.assign({}, rep, {
+      id: rep.city || rep.id,
+      name: rep.cityName || rep.name,
+      stations: g.stations.slice().sort((a, b) => (a.fastest || 0) - (b.fastest || 0)),
+      _merged: true,
+    }));
+  }
+  return out;
+}
 
 
 
 function currentMapItems() {
   if (!state.data) return [];
-  // 最大缩放（>= 4）：显示全部车站（含县级/次级小站）
+  // 最大缩放（>= 4）：显示全部车站（含县级/次级小站）；同城主城区多站按城市合并
   if (camera.zoom >= countyLayerZoom) {
-    return state.query.trim() && state.view === "city" ? state.data.cities : state.data.stations;
+    return state.query.trim() && state.view === "city" ? state.data.cities : mergeCityStations(state.data.stations);
   }
   // 车站层（1.6 起）：只显示城市级主站；县级/次级站（东/西/南/北/机场等）只在
   // 最大缩放（>=4）时展开，避免中层级就挤满小站。
   if (camera.zoom >= stationLayerZoom) {
     if (state.query.trim() && state.view === "city") return state.data.cities;
-    const all = state.data.stations;
+    const all = mergeCityStations(state.data.stations);
     if (camera.zoom >= countyLayerZoom) return all;
     // 车站层：城市级主站 + 60 分钟内或车次多的站（地级市重要站，如图片基准），
     // 县镇级（较小车程/车次少）只在最大缩放展开。
@@ -1086,13 +1120,24 @@ function tripTable(station) {
   if (!trips.length) $("trip-rows").innerHTML = '<tr><td colspan="5">当前筛选条件下没有车次</td></tr>';
 }
 
+/* 按城市合并后的点：车站层里同城主城区站（邢台/邢台东）只显示一个点，
+ * 点击时需要把该城市在 stations 里的全部站（带 trips 完整数据）列出来。 */
+function destinationStationsFor(id) {
+  const res = state.data;
+  const city = res.cities.find((c) => c.id === id);
+  if (!city) return [];
+  const ids = new Set((city.stations || []).map((s) => s.id));
+  return res.stations.filter((s) => ids.has(s.id) || s.city === id);
+}
+
 function openDestination(id) {
   const pos = findDestination(id);
   if (!pos.station && !pos.city) return;
   const city = pos.city;
-  const stations = pos.city ? pos.city.stations : null;
   // stations in city view are summary objects {id,name,fastest}; full trips are in res.stations
-  const full = stations ? stations.map((s) => state.data.stations.find((x) => x.id === s.id)).filter(Boolean) : [];
+  const full = city ? destinationStationsFor(id).sort((a, b) => (a.fastest || 0) - (b.fastest || 0)) : [];
+  const stations = city ? (full.length ? full : city.stations) : null;
+  if (city && !stations) city.stations = [];
   const cityName = city ? city.name : pos.station.name;
   const detailLabel = city ? city.province + " · " + (stations.length > 1 ? stations.length + " 个到达站" : "1 个到达站") : (pos.station.cityName !== pos.station.name ? pos.station.cityName + " · " : "") + pos.station.cityProvince;
   const fastest = city ? city.fastest : pos.station.fastest;
