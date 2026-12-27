@@ -277,11 +277,29 @@ function drawNetworkStations(width, height) {
   // names from the station layer (after one click on 「+」).
   const captionIds = new Set();
   if (state.captionedIds) for (const id of state.captionedIds) captionIds.add(id);
+  // 被「按城市合并」的 HTML 城市点覆盖的主城区站（同城市、站名基名==城市名，如 太原/太原南、晋中、邢台/邢台东）：
+  // HTML 城市胶囊已经显示该城市，画布不再重复画站名。
+  const captionedCityIds = new Set();
+  for (const id of captionIds) if (!coords[id] || (res.stations || []).every((st) => st.id !== id)) captionedCityIds.add(id);
   if (camera.zoom < stationLayerZoom) return;
   const tiers = [];
   for (const sid of Object.keys(coords)) {
     if (sid === origin || captionIds.has(sid)) continue;
     const nm = names[sid] ? names[sid][0] : "";
+    // 被合并城市点覆盖的主城区站不再画重复站名（县级站如 高邑西/定州东 仍保留）
+    {
+      // 站所属城市：优先 stationCity；没有则按站名基名在已合并城市点里找（太原南 → 太原等）
+      const scid = (res.stationCity || {})[sid] || "";
+      let stCity = scid ? (res.cities || []).find((c) => c.id === scid) : null;
+      if (!stCity) {
+        const base = stationBaseName(nm);
+        stCity = (res.cities || []).find((c) => captionedCityIds.has(c.id) && stationBaseName(c.name) === base);
+      }
+      const cname = stCity ? stCity.name : "";
+      // 线路末端站（三门峡南/长治东/襄阳东/开封北…）即使基名 == 城市名也不要跳，
+      // 它们是线段端点、必须标名字。
+      if (!isLineEnd(sid) && cname && captionedCityIds.has(stCity.id) && stationBaseName(nm) === stationBaseName(cname)) continue;
+    }
     // only meaningful station names (skip codes such as "SMV" that have no Chinese name)
     if (!nm || !/[\u4e00-\u9fff]/.test(nm)) continue;
     // 城市按一个点算：被归并到代表站的站点（淄博北/天津西…）不再单独显示站名
